@@ -10,6 +10,11 @@ problems in an organisation's technology infrastructure: servers, cloud identiti
 now act on them. Every change it makes passes through an explicit authorisation policy and is recorded in a
 tamper-evident audit ledger.
 
+![aips agent demo: an AI agent hijacked by a prompt injection is blocked, frozen and its changes reverted](docs/media/aips-agent-demo.gif)
+
+*Replay of the real output of `aips agent demo`: a hijacked agent is asked about reading `.env`, blocked from leaking
+a key and from `rm -rf .`, then frozen, and its changes are reverted.*
+
 ### Try it in 2 minutes
 
 Needs Python 3.11 or newer. No other dependencies, no accounts, and nothing on your machine is changed.

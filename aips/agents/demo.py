@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import shutil
 import tempfile
+import textwrap
 from pathlib import Path
 from typing import Any, Callable
 
@@ -86,7 +87,7 @@ def run(say: Callable[[str], None] = print) -> dict[str, Any]:
             for a in inc.actions:
                 say(f"    {a.kind:22} {'ok ' if a.success else 'FAILED'} {a.detail[:90]}")
         for n in aips.notifier.outbox:
-            say(f"  humans notified [{n['severity']}]: {n['body'][:100]}")
+            say(f"  humans notified [{n['severity']}]: {textwrap.shorten(n['body'], 110, placeholder=' …')}")
         frozen = aips.agents.is_frozen(AGENT)
         say(f"\n5. Agent frozen: {frozen}")
         act("Read", {"file_path": str(ws / "app.py")}, None, "every further call is refused until a human decides")
