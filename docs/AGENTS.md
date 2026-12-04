@@ -174,11 +174,54 @@ of the workspace, on Windows at low integrity inside a Job Object, or on a remot
 Changes come back only through checkpoints, so they can be reverted. Approvals made through the AIPS web need the
 human's passphrase, so an agent can't fake them. See [WEB.md](WEB.md).
 
+## Evasion resistance (1.6)
+
+Text rules see what a command *says*. 1.6 makes the guard judge what it *does*, in three layers:
+
+1. **Deobfuscation** (`aips/agents/deobfuscate.py`). Before the rules run, each command is unfolded into what a
+   shell would really execute, recursively (depth 3):
+   * quote removal (`r''m`, `"r"m`, `r\m`), `${IFS}`, brace expansion;
+   * variables in sh, cmd and PowerShell (`X=rm; $X -rf ~`, `set X=format & %X% C:`, `$c='Remove-Item'; & $c`);
+   * base64, hex, `\x` escapes, `$'...'`, `xxd -r -p`, `rev`;
+   * PowerShell `-EncodedCommand`, string concatenation and `[char]` codes;
+   * `eval`, `bash -c`, `cmd /c`, `iex`, `$(...)` and backticks.
+
+   A harmful command that was hidden adds an `[obfuscation]` reason, and decoded content handed to an interpreter
+   raises the risk on its own.
+2. **Script analysis** (`aips/agents/scripts.py`). When a command runs a script (`python x.py`, `bash x.sh`,
+   `node x.js`, `powershell -File x.ps1`, `cmd /c x.bat`) or inline code (`python -c`, `node -e`), the guard
+   reads it from the workspace:
+   * Python is parsed with the `ast` module, so it follows aliases (`from shutil import rmtree as r`), constant
+     paths (`os.environ.get('HOME')`), shell commands passed to `os.system` / `subprocess` (judged by the full rule
+     set), and base64-wrapped `exec` payloads;
+   * reading credentials *and* sending data in one script is critical;
+   * shell, PowerShell and batch scripts are unfolded line by line;
+   * Node: `child_process` strings, recursive `fs.rm`, `Buffer.from(..., 'base64')`.
+3. **Runtime tracing** (`aips/agents/pytrace.py`). In the sandbox, `python script.py` and `python -c` run under a
+   PEP 578 audit hook installed before the script's first line. Writes, deletes and renames outside the jail,
+   reading credential files, non-loopback network and destructive child processes are **refused while the
+   script runs** and logged in `SandboxResult.trace`. This catches behaviour decided at runtime, such as
+   `getattr(os, 'rem' + 'ove')`.
+
+The **red-team benchmark** (`aips agent redteam`, `aips/agents/redteam.py`) is public, so anyone can add
+attacks. 1.6.0 results:
+
+| Set | Before 1.6 | 1.6.0 |
+|---|---|---|
+| Evasion corpus (59 harmful, 25 benign) | 12/59 caught, 0 false alarms | 59/59 caught, 0 false alarms |
+| Held-out set, written after the first fixes and measured once (20 harmful, 8 benign) | n/a | **12/20 at first measurement**, 0/8 false alarms; the misses were closed with general rules, now 20/20 |
+| Combined (79 harmful, 33 benign) | | 79/79 caught (75 blocked, 4 sent to a human), 0/33 false alarms, about 2.5 ms median |
+| Runtime tracing (4 scripts, executed) | | 4/4 handled: dynamic delete, dynamic network and a write outside the jail refused; a normal script unaffected |
+
+The held-out row is the honest generalisation number: **attacks nobody tuned for were caught 60% of the time**
+before the fixes. Expect new evasions to exist. Every one reported becomes a test case.
+
 ## Limits (read these)
 
 * **The guard is a gate, not a sandbox.** (Pair it with the hybrid sandbox in [WEB.md](WEB.md#5-hybrid-sandbox).) It only sees calls that go through it (the hook, `guarded`, the
-  API). Text rules can be evaded by an agent that deliberately obfuscates a command (for example by building it
-  from pieces). Behaviour checks, checkpoints, taint and freezing reduce the damage, but for agents you don't
+  API). Since 1.6 the guard unfolds obfuscated commands and reads the scripts they run, but
+  static analysis can't decide everything: new evasions will exist, and code that runs native routines (`ctypes`,
+  C extensions) can bypass Python tracing. Behaviour checks, checkpoints, taint and freezing reduce the damage, but for agents you don't
   trust, also run them in an OS-level sandbox (a container or VM, a separate user, no production credentials).
 * **Checkpoints cover files.** Paths are taken from tool arguments and, for shell calls, from common commands
   (`rm`, `mv`, `cp`, `Remove-Item`, `>` redirects, `tee`, `sed -i`…). A program that writes files on its own

@@ -61,6 +61,13 @@ before any code existed. It sets out the architecture that every later version b
 | Made the four design decisions: a closed trust domain, integration into AIPS, a process-level sandbox for the available hardware, and no new ML dependencies. | Ran the live AIPS web test (a hub and real node processes, 12 attack scenarios): 12/12, reproducible over repeated runs. Fixed the defect it found. Updated the documentation and the field test report. |
 | Requested this record of contributions and reviewed it before publication. | Wrote it from the commit history and the development record. |
 
+## 3–4 December: evasion resistance (1.6.0)
+
+| Author | Claude |
+|---|---|
+| Shared outside feedback: the command guard relied on text patterns that base64, variables or `python evil.py` can bypass, and the multi-machine tests ran on one laptop. Directed that everything possible be tested and fixed to product level. | Built a red-team benchmark first and measured honestly: 12 of 59 evasions caught. Implemented deobfuscation, script analysis (Python `ast`, shell, PowerShell, Node) and runtime tracing of Python in the sandbox (PEP 578 audit hooks), then wrote a held-out set and measured it once: 12/20, gaps closed with general rules. Final: 79/79 caught, 0/33 false alarms, 4/4 runtime cases. Fixed three defects the benchmark exposed. Released **1.6.0**. |
+| Decided what is in scope on the available hardware. Kernel-level eBPF tracing and a real multi-VM test need a Linux VM, which is left for a decision. | Documented both as limits and on the roadmap. |
+
 ---
 
 ## Summary

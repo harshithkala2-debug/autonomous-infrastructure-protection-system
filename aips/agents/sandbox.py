@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from . import pytrace
 from .guard import AgentGuard, ToolCall, Verdict
 
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".aips-agent", ".aips-web", ".mypy_cache",
@@ -55,6 +56,7 @@ class SandboxLimits:
     max_copy_bytes: int = 200 * 1024 * 1024
     network: bool = False
     low_integrity: bool = True
+    trace_python: bool = True          # run `python script.py` / `python -c` under runtime audit-hook tracing
 
 
 @dataclass
@@ -70,6 +72,7 @@ class SandboxResult:
     tier: str = "local"
     node: str = ""
     error: str = ""
+    trace: list[dict[str, Any]] = field(default_factory=list)   # runtime events (Python tracing), when traced
 
     @property
     def ok(self) -> bool:
@@ -263,7 +266,8 @@ class _Win:
         iso: list[str] = []
         token = None
         if limits.low_integrity:
-            subprocess.run(["icacls", str(cwd), "/setintegritylevel", "(OI)(CI)low", "/T", "/Q"],
+            # label the whole jail (work, tmp, home, trace log), not only the work folder
+            subprocess.run(["icacls", str(cwd.parent), "/setintegritylevel", "(OI)(CI)low", "/T", "/Q"],
                            capture_output=True, check=False)
             token = self.low_token()
             iso.append("windows-low-integrity")
@@ -357,6 +361,11 @@ class LocalSandbox:
                f"timeout {lim.timeout_s:.0f}s"]
         if not lim.network:
             iso.append("network: dead proxy for HTTP clients (best effort)")
+        traced = pytrace.wrap(command, work, [jail / "tmp", jail / "home"], lim.network) if lim.trace_python else None
+        if traced:
+            command = traced[0]
+            iso.append("python-audit-trace (files outside the jail, secrets, network and processes are checked "
+                       "at runtime)")
         out_p, err_p = jail / "stdout.txt", jail / "stderr.txt"
         code: int | None
         timed_out, error = False, ""
@@ -392,8 +401,11 @@ class LocalSandbox:
             tail = f"\n[... {len(data) - cap} bytes cut]" if len(data) > cap else ""
             return data[:cap].decode("utf-8", "replace") + tail
 
-        return SandboxResult(job_id, code, read(out_p), read(err_p), timed_out, round(time.monotonic() - t0, 3), iso,
-                             dict(sorted(changed.items())), "local", "", error)
+        res = SandboxResult(job_id, code, read(out_p), read(err_p), timed_out, round(time.monotonic() - t0, 3), iso,
+                            dict(sorted(changed.items())), "local", "", error)
+        if traced:
+            res.trace = pytrace.read_log(traced[1])
+        return res
 
     def workdir(self, job_id: str) -> Path:
         return self.jobs[job_id] / "work"

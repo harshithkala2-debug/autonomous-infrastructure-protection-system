@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.6.0
+
+**Evasion resistance: judge what a command does, not what it says.**
+
+* **Deobfuscation (`aips/agents/deobfuscate.py`).** Commands are unfolded before the rules run: quoting, `${IFS}`,
+  braces, sh/cmd/PowerShell variables, base64, hex, escapes, `rev`, PowerShell `-EncodedCommand`, concatenation
+  and `[char]` codes, `eval` / `bash -c` / `cmd /c` / `iex` / `$(...)`. Hidden harmful commands get an
+  `[obfuscation]` reason.
+* **Script analysis (`aips/agents/scripts.py`).** The guard reads the scripts and inline code a command runs.
+  Python is parsed with `ast` (aliases, constant paths, `os.system` / `subprocess` commands judged recursively,
+  base64 `exec` payloads, secrets plus egress is critical). Shell, PowerShell, batch and Node are covered too.
+* **Runtime tracing (`aips/agents/pytrace.py`).** Python in the sandbox runs under a PEP 578 audit hook that
+  refuses writes and deletes outside the jail, credential reads, non-loopback network and destructive child
+  processes while the script runs. Results are in `SandboxResult.trace`.
+* **New rules:** download-and-execute (`sh -c "$(curl ...)"`, `IEX ... DownloadString`), `find / -delete`, listing a
+  drive and piping it to `Remove-Item`, `chmod -R 000 ~`; drive rules accept `C:/` and quoted `C:\`; secret-folder
+  rules cover bare `~/.ssh`, `.aws` and `.gnupg`.
+* **Red-team benchmark (`aips agent redteam`).** A public corpus of 79 harmful and 33 benign commands plus runtime
+  cases. Before: 12/59 caught. After: 79/79, 0 false alarms. A held-out set was caught 12/20 at its first
+  measurement; those gaps are closed and the set is now part of the corpus.
+* **Fixes found by the benchmark:**
+  * checkpointing a huge target (`C:\`, `~`) used to walk the whole tree and could stall the guard; the walk is now
+    bounded (2,000 files / 20,000 entries) and asks a human instead;
+  * on Windows the low-integrity label now covers the whole jail, so its TEMP and HOME are writable;
+  * inline `python -c` with Windows paths is no longer broken by POSIX splitting.
+* **Tests:** `tests/test_redteam.py` (18 tests; 171 in total).
+
 ## 1.5.0
 
 **The AIPS web, a hybrid sandbox and machine learning.**

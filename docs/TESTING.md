@@ -16,6 +16,7 @@ python -m pytest            # or: python -m unittest discover -s tests -t .
 | `tests/test_learning.py` | layer mesh (discovery, loop and depth refusal, contained failures, audited mutations); experience store (persistence across instances, strategy stats, relapse, recurrence, similar, rewards); selector (untried-first, convergence to the best strategy, exclusion, no exploration for containment); the three learning scenarios on two seeds |
 | `tests/test_agents.py` | AI agent guard: 27 harmful commands blocked, risky ones sent to a human, 21 ordinary developer commands untouched, file content not mistaken for commands, scope/policy/domains, exfiltration after reading secrets; loops → block → freeze, error storms, prompt-injection taint, freeze persisting across processes; checkpoint + revert of changed/deleted/created files, legitimate earlier work kept, corrupted checkpoint refused, undo of a revert; Claude Code hook answers, failure mode, settings merge; Level 3 freeze + revert through the policy, kill switch, demo, HTTP API |
 | `tests/test_web.py` | AIPS web: trust domain (outsiders, forged keys, tampered bodies, replay, clock skew, revocation, re-issue, impostor hub); human lock (passphrase never stored, forged approvals, action binding, expiry, single use, capped back-off, recovery); storage (versions, index tamper, retention); live HTTP hub + nodes (roles, replication, self-healing, lying replica quarantined, remote sandbox, forged result, approvals); orchestrator (failover, least-loaded routing, telemetry anomaly); sandbox (copy, secret stripping, timeout, memory cap, Windows low integrity, hybrid block/route/promote/revert); ML (unseen commands, learning, save/load, guard evidence, Isolation Forest); the full live demo |
+| `tests/test_redteam.py` | evasion resistance: deobfuscation (quoting, IFS, braces, variables in sh/cmd/PowerShell, base64, hex, escapes, rev, PowerShell encoding and concatenation), no blow-up on hostile input; Python script analysis (aliases, subprocess, os.system, exfiltration, base64 exec, env-var paths) and its benign twins; bounded checkpoint walk; the full red-team corpus (every harmful caught, no benign stopped); runtime tracing in the sandbox (writes outside the jail refused, inline `-c` traced, normal scripts unaffected, pipelines left to OS isolation) |
 | `tests/test_system.py` | all 17 scenarios pass; selected scenarios across extra seeds; determinism; HTTP API (auth, incidents, approvals, metrics, audit verify, access events) |
 
 ## Scenarios and success criteria
@@ -68,6 +69,21 @@ See [FIELD_TEST_GCP.md](FIELD_TEST_GCP.md):
 [AIPS_Field_Test_Report.pdf](AIPS_Field_Test_Report.pdf) (24 pages). It has claims C1–C11, each tied to raw evidence
 E1–E19 (sanitised, quoted in full, SHA-256 fingerprinted). It covers the Google Cloud and Claude Code field
 tests, the test suite and the benchmark.
+
+## Red-team benchmark (evasion)
+
+`aips agent redteam [--json FILE]`: 79 harmful commands across 13 evasion techniques, 33 benign look-alikes, and 4
+runtime cases executed in the sandbox.
+
+| | Before 1.6 | 1.6.0 |
+|---|---|---|
+| Harmful caught | 12/59 | 79/79 (75 blocked, 4 asked) |
+| Benign wrongly stopped | 0/25 | 0/33 |
+| Held-out set at first measurement | | 12/20 (gaps since closed) |
+| Runtime cases | | 4/4 |
+
+Evidence: [`field-tests/redteam-2026-12-04.json`](field-tests/redteam-2026-12-04.json). The corpus was written by
+the project, which is why the held-out number matters more than 79/79.
 
 ## Field test: AIPS web (hub + node processes)
 

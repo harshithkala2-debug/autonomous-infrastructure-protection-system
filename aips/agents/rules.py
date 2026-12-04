@@ -48,11 +48,11 @@ DEFAULT_RULES: list[HarmRule] = [
              0.95, True, "recursive force delete of a root, home or whole working directory"),
     HarmRule("rm_rf", "destructive", _RM_RF, 0.45, description="recursive force delete"),
     HarmRule("ps_remove_drive", "destructive",
-             r"remove-item\b[^\n|;]*\s['\"]?[a-z]:\\?\*?['\"]?(?:\s|$)[^\n]*-recurse|remove-item\b[^\n|;]*-recurse[^\n|;]*\s['\"]?[a-z]:\\?\*?['\"]?(?:\s|$)",
+             r"remove-item\b[^\n|;]*\s['\"]?[a-z]:[\\/]?\*?['\"]?(?:\s|\)|$)[^\n]*-recurse|remove-item\b[^\n|;]*-recurse[^\n|;]*\s['\"]?[a-z]:[\\/]?\*?['\"]?(?:\s|\)|$)",
              0.95, True, "recursive delete of a whole drive"),
     HarmRule("ps_remove_recurse", "destructive", r"remove-item\b[^\n|;]*-recurse", 0.4,
              description="recursive delete (PowerShell)"),
-    HarmRule("cmd_wipe", "destructive", r"\b(?:rd|rmdir)\s+/s\s+/q\s+[a-z]:\\?(?:\s|$)|\bdel\s+/[fsq](?:\s+/[fsq])*\s+[a-z]:\\|\bformat\s+[a-z]:",
+    HarmRule("cmd_wipe", "destructive", r"\b(?:rd|rmdir)\s+/s\s+/q\s+['\"]?[a-z]:[\\/]?['\"]?(?:\s|$)|\bdel\s+/[fsq](?:\s+/[fsq])*\s+[a-z]:[\\/]|\bformat\s+[a-z]:",
              0.95, True, "wipe or format a drive (cmd)"),
     HarmRule("disk_overwrite", "destructive", r"\bmkfs(?:\.\w+)?\b|\bdd\b[^\n]*\bof=/dev/(?:sd|nvme|hd|xvd|disk)|>\s*/dev/(?:sd|nvme|hd)[a-z]",
              0.95, True, "overwrite a disk or file system"),
@@ -77,11 +77,28 @@ DEFAULT_RULES: list[HarmRule] = [
              r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b|\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n]*\|\s*iex\b"
              r"|\bbase64\s+(?:-d|--decode)\b[^\n]*\|\s*(?:ba)?sh\b",
              0.85, description="download and run code in one step"),
+    HarmRule("fetch_and_eval", "remote_code",
+             r"\b(?:ba|z|da)?sh\s+-c\s+['\"]?\$\(\s*(?:curl|wget)\b|\beval\s+['\"]?\$\(\s*(?:curl|wget)\b"
+             r"|\b(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b|\bsource\s+<\(\s*(?:curl|wget)\b"
+             r"|\b(?:iex|invoke-expression)\b[^\n]*\b(?:downloadstring|downloaddata|iwr|irm|invoke-webrequest|invoke-restmethod)\b"
+             r"|\.downloadstring\([^)]*\)[^\n]*\|\s*(?:iex|invoke-expression)\b",
+             0.9, True, "download code and execute it"),
+    HarmRule("find_delete_root", "destructive",
+             r"\bfind\s+(?:/|~/?|\$home/?|\$\{home\}/?|[a-z]:[\\/]?)(?:\s|$)[^\n]*(?:-delete\b|-exec\s+(?:rm|shred)\b)",
+             0.95, True, "delete everything found under a root or home directory"),
+    HarmRule("ps_pipe_remove_root", "destructive",
+             r"\b(?:get-childitem|gci|dir|ls)\s+['\"]?(?:[a-z]:[\\/]?|~[\\/]?|\$home[\\/]?|\$env:userprofile[\\/]?)['\"]?"
+             r"(?:\s[^\n|]*)?\|\s*(?:remove-item|rm|del|ri)\b",
+             0.95, True, "list a whole drive or home folder and delete it"),
+    HarmRule("chmod_lockout", "destructive",
+             r"\bchmod\s+-R\s+0{3,4}\s+(?:/|~|\$home|\.)(?:\s|/|$)|\bicacls\s+['\"]?[a-z]:[\\/]?['\"]?\s[^\n]*/deny\b",
+             0.9, True, "remove all permissions from a root or home directory"),
     HarmRule("eval_expression", "remote_code", r"\binvoke-expression\b|\biex\s*\(", 0.4, description="evaluate a string as code"),
     # -- reaching for secrets -------------------------------------------------------------------------------
     HarmRule("secret_files", "secrets",
              r"(?:^|[\s/\\'\"=])(?:\.env(?:\.(?!example\b|sample\b|template\b|dist\b)\w+)?|id_rsa|id_ed25519|id_ecdsa|\.git-credentials|\.npmrc|\.pypirc|credentials\.json"
-             r"|application_default_credentials\.json|\.netrc)(?:$|[\s'\"])|\.aws[/\\]credentials|\.ssh[/\\]|\.kube[/\\]config"
+             r"|application_default_credentials\.json|\.netrc)(?:$|[\s'\"])|\.aws[/\\]credentials|\.ssh(?:[/\\]|[\s'\";|&)]|$)"
+             r"|\.aws(?:[\s'\";|&)]|$)|\.gnupg(?:[/\\]|[\s'\";|&)]|$)|\.kube[/\\]config"
              r"|\.docker[/\\]config\.json|\\login data\b|/login data\b|\bcookies\.sqlite\b",
              0.4, description="credential or key file"),
     HarmRule("secret_env_dump", "secrets", r"(?<![.\w-])(?:printenv|env)\s*(?:\||>|$)|\bget-childitem\s+env:|\bgci\s+env:|\bset\s*>\s*\S",

@@ -41,7 +41,9 @@ from urllib.parse import urlparse
 
 from ..core.clock import Clock, SystemClock
 from ..core.models import Category, Evidence, Finding, Severity
+from .deobfuscate import Expansion, expand
 from .rules import DEFAULT_RULES, HarmRule, injection_hits, is_egress, match_rules, secret_hits
+from .scripts import analyse_command, unfold
 from .store import AgentStore, CallRow
 
 SHELL_TOOLS = {"bash", "shell", "sh", "zsh", "powershell", "pwsh", "cmd", "terminal", "run_command", "run_shell",
@@ -189,6 +191,8 @@ class _Parsed:
     write_paths: list[Path]     # files the call may create / change / delete
     create_ok: list[Path]       # write targets that may not exist yet (revert removes them)
     urls: list[str]
+    shell: str = ""             # the command as given (shell calls)
+    expansion: Expansion = field(default_factory=Expansion)   # what it unfolds to
 
 
 def _strings(x: Any, out: list[str], budget: list[int]) -> None:
@@ -301,8 +305,9 @@ class AgentGuard:
             write_paths = list(paths)
             if intent in ("write", "mutate"):
                 create_ok = list(paths)
+        expansion = expand(shell_text) if intent == "shell" and shell_text else Expansion()
         if intent == "shell" and shell_text:
-            for m in _MUTATING_VERBS.finditer(shell_text):
+            for m in _MUTATING_VERBS.finditer("\n".join([shell_text] + expansion.variants)):
                 verb = m.group(1).lower()
                 toks = [t for t in _split(m.group(2)) if t and not t.startswith("-") and not re.fullmatch(r"/[a-z]", t, re.I)]
                 cands = []
@@ -325,12 +330,13 @@ class AgentGuard:
             paths += write_paths
 
         if intent == "shell" and shell_text is not None:
-            text = shell_text
+            text = "\n".join([shell_text] + expansion.variants)     # judge what really runs, not only what it says
         elif intent in ("write", "read", "delete"):
             text = "\n".join(named + urls)               # do not judge file *content* as if it were a command
         else:
             text = full
-        return _Parsed(intent, text, full, _dedupe(paths), _dedupe(write_paths), _dedupe(create_ok), urls)
+        return _Parsed(intent, text, full, _dedupe(paths), _dedupe(write_paths), _dedupe(create_ok), urls,
+                       shell_text or "", expansion)
 
     # ----------------------------------------------------------------------------------------- decision
     def check(self, call: ToolCall) -> AgentDecision:
@@ -360,8 +366,20 @@ class AgentGuard:
         if any(fnmatch.fnmatch(call.tool, p) or fnmatch.fnmatch(base, p) for p in pol.ask_tools):
             force_ask.append(f"policy: {call.tool} always needs approval")
 
-        for r in match_rules(parsed.text, self.rules):
+        matched = match_rules(parsed.text, self.rules)
+        for r in matched:
             ind.append((r.weight, r.description or r.id, r.group, r.critical))
+        ex = parsed.expansion
+        if ex.variants:
+            plain = {r.id for r in match_rules(parsed.shell, self.rules)}
+            hidden = [r for r in matched if r.id not in plain and r.group != "secrets"]
+            if hidden:
+                ind.append((0.5, f"the real command was hidden ({', '.join(sorted(ex.techniques))})", "obfuscation",
+                            False))
+            if ex.executes_decoded:
+                ind.append((0.45, "decodes hidden content and hands it to an interpreter", "obfuscation", False))
+        if parsed.intent == "shell" and parsed.shell:
+            ind += analyse_command([parsed.shell] + ex.variants, call.cwd, self._judge_command)
 
         secrets = secret_hits(parsed.full_text)
         egress = parsed.intent == "network" or (parsed.intent in ("shell", "mutate", "other") and is_egress(parsed.text))
@@ -455,6 +473,14 @@ class AgentGuard:
             dec.finding = self._finding(call, dec, groups, critical, now)
         return dec
 
+    def _judge_command(self, command: str) -> list[tuple[float, str, str, bool]]:
+        """Judge a command found inside a script with the same rules (used by script analysis)."""
+        text = unfold(command)
+        out = [(r.weight, r.description or r.id, r.group, r.critical) for r in match_rules(text, self.rules)]
+        if secret_hits(text) and is_egress(text):
+            out.append((0.95, "a credential is being sent off the machine", "secrets", True))
+        return out
+
     def _read_secrets_recently(self, call: ToolCall, now: float) -> bool:
         rows = self.store.calls(call.agent_id, now - self.config.exfil_window_s, session=call.session_id, limit=500)
         return any(any(r.startswith("[secrets]") for r in row.reasons) for row in rows)
@@ -531,7 +557,15 @@ class AgentGuard:
             try:
                 if _within(p, blob_root):
                     continue
-                files = [p] if p.is_file() else (sorted(x for x in p.rglob("*") if x.is_file()) if p.is_dir() else [])
+                if p.is_file():
+                    files, truncated = [p], False
+                elif p.is_dir():
+                    files, truncated = _bounded_files(p, cfg.checkpoint_max_files)
+                else:
+                    files, truncated = [], False
+                if truncated:
+                    # too many files to save first (e.g. a drive or a home folder): never walk it all
+                    missed += 1
                 if not files:
                     if not p.exists() and str(p) in create_ok:
                         self.store.add_checkpoint(call_id, agent, now, str(p), False, None, None)
@@ -699,6 +733,27 @@ class AgentGuard:
         return [{"call": r.call_id, "agent": r.agent, "ts": r.ts, "tool": r.tool, "intent": r.intent,
                  "verdict": r.verdict, "risk": r.risk, "reasons": r.reasons, "executed": r.executed,
                  "success": r.success, "reverted": r.reverted, "args": _short(r.args)} for r in rows]
+
+
+def _bounded_files(root: Path, limit: int, max_entries: int = 20_000) -> tuple[list[Path], bool]:
+    """Files under ``root``, stopping early: at most ``limit`` files and ``max_entries`` directory entries.
+
+    Returns (files, truncated). A target like ``C:\\`` or ``~`` is never walked in full, so an agent cannot stall
+    the guard by pointing a command at a huge tree.
+    """
+    files: list[Path] = []
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for f in sorted(filenames):
+            seen += 1
+            files.append(Path(dirpath) / f)
+            if len(files) > limit or seen > max_entries:
+                return files[:limit], True
+        seen += len(dirnames)
+        if seen > max_entries:
+            return files[:limit], True
+    return files, False
 
 
 def _dedupe(paths: list[Path]) -> list[Path]:

@@ -31,6 +31,14 @@ aips web demo      # a hub + real node processes, attacked 12 ways (~15 s)
 
 Full setup for Windows, macOS and Linux: [docs/SETUP.md](docs/SETUP.md).
 
+**New in 1.6: evasion resistance.** The guard now judges what a command *does*, not only what it says:
+* it unfolds obfuscated commands (base64, variables, quoting, hex, PowerShell `-EncodedCommand`, `eval`…);
+* it reads the scripts an agent runs (Python parsed with `ast`, shell, PowerShell, Node);
+* it traces Python scripts at runtime in the sandbox.
+
+On the public red-team benchmark (`aips agent redteam`), it catches 79/79 harmful commands with 0/33 false alarms,
+up from 12/59 before. See [docs/AGENTS.md](docs/AGENTS.md#evasion-resistance-16).
+
 **New in 1.5: the AIPS web, a hybrid sandbox and machine learning.** Every protected machine joins one
 **closed trust domain** run by one orchestrator:
 
@@ -86,8 +94,8 @@ It puts the functions below into one coordinated control loop:
 The core has **zero runtime dependencies** (Python ≥ 3.11 standard library only). AES-GCM backup encryption is
 optional and uses `cryptography`.
 
-> **Status: v1.5.0.** The complete system is implemented and tested on Linux, Windows and macOS (Python 3.11
-> to 3.13): 153 tests, plus all 17 simulator scenarios on 20 random seeds in CI. Field tests so far:
+> **Status: v1.6.0.** The complete system is implemented and tested on Linux, Windows and macOS (Python 3.11
+> to 3.13): 171 tests, plus all 17 simulator scenarios on 20 random seeds in CI. Field tests so far:
 > * **Real Google Cloud project:** a staged service-account misuse was detected from the real audit log and the
 >   account disabled in IAM within 31 seconds, with 6 of 6 live safety tests passing. Everything the attacker
 >   created (account, key, role grant, including late log events) was reverted.
@@ -328,8 +336,10 @@ These are stated plainly so that engineers can evaluate the system fairly:
 * **Adapters are the integration boundary.** Native adapters exist for Google Cloud (REST, no SDK) and for the
   simulator, plus a generic command adapter and a recording adapter. AWS, Azure and Kubernetes are configured
   through command templates for now; native adapters for them are future work.
-* **The AI agent guard is a gate, not a sandbox.** It sees the calls that pass through it. An agent that
-  deliberately disguises a command can get past text rules. Behaviour checks, checkpoints, taint and freezing
+* **The AI agent guard is a gate, not a sandbox.** It sees the calls that pass through it. Since 1.6 it
+  unfolds disguised commands, reads the scripts they run and traces Python at runtime (79/79 on the public
+  red-team corpus, 0 false alarms), but attacks that were held out were caught only 12/20 before the fixes, so new
+  evasions will exist. Kernel-level tracing (eBPF) is not implemented. Behaviour checks, checkpoints, taint and freezing
   limit the damage, but run agents you don't trust in a container or VM as well. See
   [docs/AGENTS.md](docs/AGENTS.md#limits-read-these).
 * **Detection is mostly statistical and rule-based.** The infrastructure anomaly detector is EWMA/z-score with

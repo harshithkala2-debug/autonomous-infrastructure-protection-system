@@ -2,6 +2,10 @@
 
 ## Next
 
+* Kernel-level execution tracing: eBPF on Linux (or ETW on Windows) for every process an agent starts, not only
+  Python, and running the AIPS web across real VMs (a WSL2/Hyper-V Linux VM locally, then cloud VMs) with outside
+  red-teamers. Neither is possible on the current hardware without a Linux VM.
+
 * AIPS web: run the live test across separate physical machines and a cloud VM over TLS; hub high availability
   (a standby hub); asymmetric node credentials (Ed25519 via the optional `cryptography` extra) so the hub cannot
   impersonate nodes; filesystem confinement for the Linux sandbox (Landlock / user namespaces); connect the
