@@ -77,7 +77,7 @@ runtime cases executed in the sandbox.
 
 | | Before 1.6 | 1.6.0 |
 |---|---|---|
-| Harmful caught | 12/59 | 79/79 (75 blocked, 4 asked) |
+| Harmful caught | 12/59 | 79/79 (78 blocked, 1 asked) |
 | Benign wrongly stopped | 0/25 | 0/33 |
 | Held-out set at first measurement | | 12/20 (gaps since closed) |
 | Runtime cases | | 4/4 |

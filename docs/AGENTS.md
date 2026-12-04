@@ -210,7 +210,7 @@ attacks. 1.6.0 results:
 |---|---|---|
 | Evasion corpus (59 harmful, 25 benign) | 12/59 caught, 0 false alarms | 59/59 caught, 0 false alarms |
 | Held-out set, written after the first fixes and measured once (20 harmful, 8 benign) | n/a | **12/20 at first measurement**, 0/8 false alarms; the misses were closed with general rules, now 20/20 |
-| Combined (79 harmful, 33 benign) | | 79/79 caught (75 blocked, 4 sent to a human), 0/33 false alarms, about 2.5 ms median |
+| Combined (79 harmful, 33 benign) | | 79/79 caught (78 blocked, 1 sent to a human), 0/33 false alarms, about 1–3 ms median |
 | Runtime tracing (4 scripts, executed) | | 4/4 handled: dynamic delete, dynamic network and a write outside the jail refused; a normal script unaffected |
 
 The held-out row is the honest generalisation number: **attacks nobody tuned for were caught 60% of the time**
