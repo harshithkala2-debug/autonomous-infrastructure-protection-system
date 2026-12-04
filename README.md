@@ -38,6 +38,16 @@ aips web demo      # a hub + real node processes, attacked 12 ways (~15 s)
 
 Full setup for Windows, macOS and Linux: [docs/SETUP.md](docs/SETUP.md).
 
+**New in 1.7: zero-trust gates** (designed by the author). An untrusted agent task starts with no permissions in
+a staged playground. Every door out needs:
+* a single-use token from an independent token generator, bound to the task's manifest;
+* 3 of 4 independent guard bots agreeing.
+
+An EVM-style lock stops "read a secret" and "send it out" from ever happening in the same transaction. A mediator
+commits the result all-or-nothing, or freezes the agent. A trust ledger tracks each agent's honesty.
+
+Attack suite: **15/15** (`aips agent zerotrust`). See [docs/AGENTS.md](docs/AGENTS.md#zero-trust-gates-17).
+
 **New in 1.6: evasion resistance.** The guard now judges what a command *does*, not only what it says:
 * it unfolds obfuscated commands (base64, variables, quoting, hex, PowerShell `-EncodedCommand`, `eval`…);
 * it reads the scripts an agent runs (Python parsed with `ast`, shell, PowerShell, Node);
@@ -101,8 +111,8 @@ It puts the functions below into one coordinated control loop:
 The core has **zero runtime dependencies** (Python ≥ 3.11 standard library only). AES-GCM backup encryption is
 optional and uses `cryptography`.
 
-> **Status: v1.6.0.** The complete system is implemented and tested on Linux, Windows and macOS (Python 3.11
-> to 3.13): 171 tests, plus all 17 simulator scenarios on 20 random seeds in CI. Field tests so far:
+> **Status: v1.7.0.** The complete system is implemented and tested on Linux, Windows and macOS (Python 3.11
+> to 3.13): 183 tests, plus all 17 simulator scenarios on 20 random seeds in CI. Field tests so far:
 > * **Real Google Cloud project:** a staged service-account misuse was detected from the real audit log and the
 >   account disabled in IAM within 31 seconds, with 6 of 6 live safety tests passing. Everything the attacker
 >   created (account, key, role grant, including late log events) was reverted.

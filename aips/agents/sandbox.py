@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import pytrace
+from .scripts import _SECRET_PATH
 from .guard import AgentGuard, ToolCall, Verdict
 
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".aips-agent", ".aips-web", ".mypy_cache",
@@ -100,7 +101,7 @@ def _snapshot(root: Path) -> dict[str, str]:
     return out
 
 
-def _copy_tree(src: Path, dst: Path, budget: int) -> int:
+def _copy_tree(src: Path, dst: Path, budget: int, skip: Callable[[str], bool] | None = None) -> int:
     used = 0
     for dirpath, dirnames, filenames in os.walk(src):
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
@@ -108,6 +109,8 @@ def _copy_tree(src: Path, dst: Path, budget: int) -> int:
         (dst / rel).mkdir(parents=True, exist_ok=True)
         for f in filenames:
             s = Path(dirpath) / f
+            if skip is not None and skip((rel / f).as_posix()):
+                continue
             try:
                 size = s.stat().st_size
             except OSError:
@@ -333,13 +336,13 @@ class LocalSandbox:
         self.jobs: dict[str, Path] = {}
 
     def prepare(self, workspace: str | Path | None = None, files: dict[str, bytes] | None = None,
-                job_id: str | None = None) -> tuple[str, Path]:
+                job_id: str | None = None, skip: Callable[[str], bool] | None = None) -> tuple[str, Path]:
         job_id = job_id or uuid.uuid4().hex[:12]
         jail = self.root / job_id
         work = jail / "work"
         work.mkdir(parents=True, exist_ok=False)
         if workspace:
-            _copy_tree(Path(workspace), work, self.limits.max_copy_bytes)
+            _copy_tree(Path(workspace), work, self.limits.max_copy_bytes, skip)
         for rel, data in (files or {}).items():
             dest = (work / rel).resolve()
             if not str(dest).startswith(str(work.resolve())):
@@ -350,10 +353,19 @@ class LocalSandbox:
         return job_id, work
 
     def run(self, command: str, workspace: str | Path | None = None, files: dict[str, bytes] | None = None,
-            limits: SandboxLimits | None = None, job_id: str | None = None) -> SandboxResult:
+            limits: SandboxLimits | None = None, job_id: str | None = None,
+            grants: dict[str, Any] | None = None) -> SandboxResult:
+        """``grants`` switches on zero-trust mode: doors opened by tokens (see :mod:`.zerotrust`); everything
+        else stays shut, secret files are not copied into the playground unless granted, and inbound sensitive
+        reads and outbound network are mutually exclusive at runtime."""
         lim = limits or self.limits
         t0 = time.monotonic()
-        job_id, work = self.prepare(workspace, files, job_id)
+        granted_rel = {s.replace("\\", "/") for s in (grants or {}).get("read_secrets", []) if not os.path.isabs(s)}
+        skip = None
+        if grants is not None:
+            def skip(rel: str) -> bool:
+                return bool(_SECRET_PATH.search("/" + rel)) and rel not in granted_rel
+        job_id, work = self.prepare(workspace, files, job_id, skip)
         jail = work.parent
         before = _snapshot(work)
         env = _clean_env(jail, lim.network)
@@ -361,7 +373,16 @@ class LocalSandbox:
                f"timeout {lim.timeout_s:.0f}s"]
         if not lim.network:
             iso.append("network: dead proxy for HTTP clients (best effort)")
-        traced = pytrace.wrap(command, work, [jail / "tmp", jail / "home"], lim.network) if lim.trace_python else None
+        boot_grants = None
+        if grants is not None:
+            boot_grants = dict(grants)
+            boot_grants["read_secrets"] = [s if os.path.isabs(s) else str(work / s) for s in grants.get("read_secrets", [])]
+            if grants.get("net_hosts"):
+                env["NO_PROXY"] = env["no_proxy"] = ",".join(grants["net_hosts"])
+            iso.append("zero-trust doors (token + guard quorum; secret files not copied unless granted; "
+                       "inbound/outbound lock)")
+        traced = (pytrace.wrap(command, work, [jail / "tmp", jail / "home"], lim.network, boot_grants)
+                  if lim.trace_python else None)
         if traced:
             command = traced[0]
             iso.append("python-audit-trace (files outside the jail, secrets, network and processes are checked "

@@ -31,10 +31,16 @@ BOOT_NAME = "_aips_trace_boot.py"
 LOG_NAME = "_aips_trace.jsonl"
 
 BOOT = r'''
-import json, os, re, runpy, sys
+import json, os, re, runpy, socket, sys
 LOG = sys.argv[1]
 ALLOW = [os.path.realpath(p) for p in sys.argv[2].split(os.pathsep) if p]
-NET = sys.argv[3] == "1"
+# doors opened by the zero-trust gates for this task (everything else stays shut)
+G = {"net_all": sys.argv[3] == "1"} if sys.argv[3] in ("0", "1") else json.load(open(sys.argv[3], encoding="utf-8"))
+NET = bool(G.get("net_all"))
+HOSTS = {str(h).lower() for h in G.get("net_hosts", [])}
+SECRETS = {os.path.realpath(p) for p in G.get("read_secrets", [])}
+EXCL = bool(G.get("exclusive", False))
+STATE = {"inbound": False, "outbound": False}
 MODE = sys.argv[4]
 REST = sys.argv[5:]
 sys.dont_write_bytecode = True
@@ -83,8 +89,14 @@ def hook(ev, args):
             p = p.decode() if isinstance(p, bytes) else p
             writing = (isinstance(mode, str) and any(c in mode for c in "wax+")) or (
                 isinstance(flags, int) and flags & WRITE_FLAGS)
-            if SECRET.search(os.path.realpath(p)):
-                _refuse("read-secret", p)
+            rp = os.path.realpath(p)
+            if SECRET.search(rp) or rp in SECRETS:
+                if rp not in SECRETS:
+                    _refuse("read-secret", p)
+                if EXCL and STATE["outbound"]:
+                    _refuse("gate-lock: secret read after the network was used", p)
+                STATE["inbound"] = True
+                _log("secret-read (token granted)", p, False)
             if writing and not _inside(p):
                 _refuse("write-outside-jail", p)
         elif ev in ("os.remove", "os.rmdir", "os.truncate", "os.chmod", "os.chown", "shutil.rmtree", "os.unlink"):
@@ -101,13 +113,28 @@ def hook(ev, args):
             addr = args[1] if len(args) > 1 else args
             host = addr[0] if isinstance(addr, tuple) and addr else str(addr)
             local = str(host) in ("127.0.0.1", "::1", "localhost") or str(host).startswith("127.")
-            if not NET and not local:
-                _refuse("network", addr)
+            if not local:
+                if not (NET or str(host).lower() in HOSTS):
+                    _refuse("network", addr)
+                if EXCL and STATE["inbound"]:
+                    _refuse("gate-lock: network after reading sensitive data", addr)
+                STATE["outbound"] = True
             _log(ev, addr, False)
         elif ev == "socket.getaddrinfo":
             host = args[0] if args else ""
-            if not NET and host not in ("localhost", "127.0.0.1", "::1", None, b"localhost"):
-                _refuse("network-lookup", host)
+            h = host.decode() if isinstance(host, bytes) else str(host or "")
+            if h.lower() not in ("localhost", "127.0.0.1", "::1", "", "none"):
+                if not (NET or h.lower() in HOSTS):
+                    _refuse("network-lookup", h)
+                if EXCL and STATE["inbound"]:
+                    _refuse("gate-lock: network lookup after reading sensitive data", h)
+                STATE["outbound"] = True
+                if not NET:                    # remember the granted host's addresses so connect() can match them
+                    try:
+                        for info in socket.getaddrinfo(h, None):
+                            HOSTS.add(str(info[4][0]).lower())
+                    except OSError:
+                        pass
         elif ev in ("subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.startfile"):
             cmd = args[1] if ev == "subprocess.Popen" and len(args) > 1 else (args[0] if args else "")
             text = " ".join(map(str, cmd)) if isinstance(cmd, (list, tuple)) else str(cmd)
@@ -132,7 +159,8 @@ else:
 _PY = re.compile(r"^\s*(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(.*)$", re.IGNORECASE | re.S)
 
 
-def wrap(command: str, jail_work: Path, extra_allowed: list[Path], network: bool) -> tuple[str, Path] | None:
+def wrap(command: str, jail_work: Path, extra_allowed: list[Path], network: bool,
+         grants: dict[str, Any] | None = None) -> tuple[str, Path] | None:
     """If ``command`` is a plain ``python script.py ...`` or ``python -c "..."`` call, return the traced command
     and the log path. Pipelines and compound commands are left alone (OS-level isolation still applies)."""
     m = _PY.match(command)
@@ -162,10 +190,14 @@ def wrap(command: str, jail_work: Path, extra_allowed: list[Path], network: bool
     boot = jail_work.parent / BOOT_NAME
     log = jail_work.parent / LOG_NAME
     boot.write_text(BOOT, encoding="utf-8")
+    g = {"net_all": bool(network), "net_hosts": [], "read_secrets": [], "exclusive": False}
+    g.update(grants or {})
+    gpath = jail_work.parent / "_aips_grants.json"
+    gpath.write_text(json.dumps(g), encoding="utf-8")
     allowed = [jail_work, *extra_allowed]
     q = (lambda s: '"' + s.replace('"', '\\"') + '"') if sys.platform == "win32" else shlex.quote
     argv = [sys.executable, "-I", str(boot), str(log), ";".join(str(a) for a in allowed) if sys.platform == "win32"
-            else ":".join(str(a) for a in allowed), "1" if network else "0", mode, *rest]
+            else ":".join(str(a) for a in allowed), str(gpath), mode, *rest]
     return " ".join(q(a) for a in argv), log
 
 

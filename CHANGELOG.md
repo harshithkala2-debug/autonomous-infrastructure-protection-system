@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.7.0
+
+**Zero-trust gates: the author's sandbox and gate architecture.**
+
+* **Zero-trust entry.** A task with a manifest starts with no permissions in the playground. Secret files are not
+  copied into it unless a token grants them (`LocalSandbox.run(grants=...)`).
+* **Token generator (`TokenAuthority`).** Issues single-use, expiring, HMAC-signed tokens bound to agent, task,
+  door and resource, only if the human-registered task manifest allows them. `verify` answers "did you make this?"
+  and rejects forged, edited, replayed, expired and re-bound tokens.
+* **Quorum guards (`DoorKeeper`).** Four independent guard bots (rules, model, scope, trust) vote on each door.
+  It opens on 3 of 4 with no critical veto, so one compromised or tricked guard can't open or block a door.
+* **EVM-style lock (`GateTransaction` + runtime tracing).** Inbound sensitive and outbound doors are mutually
+  exclusive within a transaction, enforced by the gate keeper and inside running Python.
+* **Mediator two-phase commit.** Reviews write scope, mass deletion, credentials, harmful new scripts, guard-rail
+  files and runtime refusals, then commits all changes (checkpointed) or none, freezing the agent on anomalies.
+* **Trust ledger.** A per-agent honesty record. A forged token means a trust-guard veto and a freeze until a
+  human reset.
+* **Attack suite (`aips agent zerotrust`):** 15/15. The first run found 4 defects, all fixed.
+* **Tests:** `tests/test_zerotrust.py` (12 tests; 183 in total).
+
 ## 1.6.0
 
 **Evasion resistance: judge what a command does, not what it says.**

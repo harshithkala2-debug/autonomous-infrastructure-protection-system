@@ -300,6 +300,13 @@ def cmd_agent(args) -> int:
     from .agents import claude_code
     if args.verb == "hook":
         return claude_code.main(state_dir=args.state, scope=args.scope)
+    if args.verb == "zerotrust":
+        from .agents.ztdemo import run as run_zt
+        res = run_zt(print)
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(res, indent=2, default=str), encoding="utf-8")
+            print(f"results written to {args.json_out}")
+        return 0 if res["passed"] == res["total"] else 1
     if args.verb == "redteam":
         from .agents.redteam import run as run_redteam
         res = run_redteam(print)
@@ -423,7 +430,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ag = sub.add_parser("agent", help="protect AI agents: Claude Code hook, demo, status, revert, unfreeze")
     ag.add_argument("verb", choices=["hook", "demo", "install-hook", "status", "history", "check", "revert",
-                                     "undo-revert", "unfreeze", "redteam"])
+                                     "undo-revert", "unfreeze", "redteam", "zerotrust"])
     ag.add_argument("--json", dest="json_out", help="redteam: write the full results to this file")
     ag.add_argument("--state", help="state directory (default ~/.aips-agent or AIPS_AGENT_HOME)")
     ag.add_argument("--scope", choices=["session", "global"], default="session",

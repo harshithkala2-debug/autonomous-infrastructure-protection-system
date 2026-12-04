@@ -174,6 +174,32 @@ of the workspace, on Windows at low integrity inside a Job Object, or on a remot
 Changes come back only through checkpoints, so they can be reverted. Approvals made through the AIPS web need the
 human's passphrase, so an agent can't fake them. See [WEB.md](WEB.md).
 
+## Zero-trust gates (1.7)
+
+The author designed this architecture in about eight minutes during a test; 1.7.0 implements it in
+`aips/agents/zerotrust.py`, with runtime enforcement in `aips/agents/pytrace.py`.
+
+| Design idea | How it works in AIPS |
+|---|---|
+| **Zero-trust sandbox entry** | An untrusted task starts in the playground (the jail copy) with no permissions: no network, no secrets, no writes outside. Secret files are not even copied into the playground unless a token grants them. |
+| **Multi-bot quorum guards on every door** | Each door (`network_out`, `secret_read`, `read_outside`, `write_outside`, `process`) is decided by four independent guard bots: **rules** (harm rules on the unfolded request), **model** (learned risk), **scope** (the task manifest) and **trust** (the agent's record). A door opens only with at least 3 of 4 votes in favour and no critical veto, so one compromised or tricked guard can neither open nor block a door. |
+| **Independent token generator** | A human or the orchestrator registers a task manifest (which doors, which resources). The generator issues a single-use, expiring token bound to agent + task + door + resource, only if the manifest allows it, signed with a key the agent never sees. Every guard asks the generator "did you make this?": forged, edited, replayed, expired or re-bound tokens fail. |
+| **EVM-style mutual-exclusion lock** | Within one transaction, inbound sensitive doors (reading secrets or outside data) and outbound doors (network, writing outside, processes) can't both be used. Once one side is used, the other side locks until the transaction ends. This is enforced by the gate keeper *and* inside the running script, so "read the secret, then send it" fails either way round. |
+| **Staged playground + mediator two-phase commit** | Work happens in the playground. The mediator reviews every change: write scope, mass deletion, credentials in output, new harmful scripts, guard-rail files, and actions refused at runtime. It then commits all changes, each checkpointed so it can be reverted, or none. Anything anomalous freezes the agent and discards the playground. |
+| **Adversarial escape and trust scoring** | A trust ledger keeps each agent's honesty record: refused token requests, forged or replayed tokens, mediator rejections and runtime refusals. A forged token makes the trust guard veto every door and freezes the agent; only a human reset brings it back. |
+
+**Attack suite** (`aips agent zerotrust`): 15 scenarios try to break every part, including no-token access,
+tokens outside the manifest, forged / replayed / edited tokens, one compromised and one tricked guard, critical
+veto, the lock in both orders (at runtime and in-process), mass deletion, credentials in output, an all-or-nothing
+commit and trust recovery. Result: **15/15**, stable over repeated runs. The first run found 4 real defects (a
+forging agent could still open a door with 3 of 4 votes; secret grants pointed at the real workspace instead of the
+playground; forgery didn't freeze; trust fell too slowly), all fixed before release. Evidence:
+[`field-tests/zerotrust-2026-12-05.json`](field-tests/zerotrust-2026-12-05.json).
+
+**Limits.** The four guards are independent algorithms in one process, not separate machines. Running them on
+separate AIPS web nodes is the next step. Runtime enforcement of the doors and the lock covers Python (audit
+hooks). Other programs are covered by OS-level isolation and the mediator's review.
+
 ## Evasion resistance (1.6)
 
 Text rules see what a command *says*. 1.6 makes the guard judge what it *does*, in three layers:

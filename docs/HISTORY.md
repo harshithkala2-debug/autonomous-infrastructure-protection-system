@@ -68,6 +68,12 @@ before any code existed. It sets out the architecture that every later version b
 | Shared outside feedback: the command guard relied on text patterns that base64, variables or `python evil.py` can bypass, and the multi-machine tests ran on one laptop. Directed that everything possible be tested and fixed to product level. | Built a red-team benchmark first and measured honestly: 12 of 59 evasions caught. Implemented deobfuscation, script analysis (Python `ast`, shell, PowerShell, Node) and runtime tracing of Python in the sandbox (PEP 578 audit hooks), then wrote a held-out set and measured it once: 12/20, gaps closed with general rules. Final: 79/79 caught, 0/33 false alarms, 4/4 runtime cases. Fixed three defects the benchmark exposed. Released **1.6.0**. |
 | Decided what is in scope on the available hardware. Kernel-level eBPF tracing and a real multi-VM test need a Linux VM, which is left for a decision. | Documented both as limits and on the roadmap. |
 
+## 5 December: zero-trust gates (1.7.0)
+
+| Author | Claude |
+|---|---|
+| Designed, in about eight minutes during a test, a zero-trust sandbox and gate architecture: a zero-permission playground; quorum guard bots on every door; an independent token generator that guards verify with ("did you make this?"); an EVM-style lock so that inbound and outbound doors can't be open together; a mediator with a two-phase commit; and trust scoring of each agent's honesty. Directed that it be built, attacked, fixed and re-tested to product level. | Implemented the design as **1.7.0** (`zerotrust.py`, runtime lock in `pytrace.py`, secret-free playground in `sandbox.py`). Wrote a 15-scenario attack suite against it. The first run found 4 defects, all fixed, and it then passed 15/15 on repeated runs. Added 12 tests and updated the docs. |
+
 ---
 
 ## Summary

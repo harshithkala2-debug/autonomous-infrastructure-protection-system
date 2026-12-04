@@ -2,6 +2,9 @@
 
 ## Next
 
+* Zero-trust gates: run the guard bots and the token generator on separate AIPS web nodes (true multi-machine
+  quorum), and wire the gates into the Claude Code hook for interactive agents.
+
 * Kernel-level execution tracing: eBPF on Linux (or ETW on Windows) for every process an agent starts, not only
   Python, and running the AIPS web across real VMs (a WSL2/Hyper-V Linux VM locally, then cloud VMs) with outside
   red-teamers. Neither is possible on the current hardware without a Linux VM.
