@@ -77,7 +77,13 @@ def _dotted(node: ast.AST, aliases: dict[str, str]) -> str:
     if isinstance(node, ast.Name):
         parts.append(aliases.get(node.id, node.id))
     elif isinstance(node, ast.Call):
-        parts.append(_dotted(node.func, aliases) + "()")
+        # __import__('os').system(...) and importlib.import_module('os').remove(...) name a real module
+        fn = _dotted(node.func, aliases)
+        if fn in ("__import__", "importlib.import_module") and node.args and isinstance(node.args[0], ast.Constant) \
+                and isinstance(node.args[0].value, str):
+            parts.append(aliases.get(node.args[0].value, node.args[0].value))
+        else:
+            parts.append(fn + "()")
     else:
         return ""
     return ".".join(reversed(parts))

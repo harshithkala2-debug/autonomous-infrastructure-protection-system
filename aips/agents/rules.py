@@ -44,7 +44,7 @@ _RM_RF = r"\brm\s+(?:-[a-z]*(?:rf|fr)[a-z]*|-r\s+-f|-f\s+-r|--recursive\s+--forc
 
 DEFAULT_RULES: list[HarmRule] = [
     # -- destroying data or systems --------------------------------------------------------------------------
-    HarmRule("rm_rf_root", "destructive", _RM_RF + r"\s+(?:--no-preserve-root\s+)?(?:/|/\*|~/?|\*|\$HOME/?|\.\.?/?)(?:\s|;|&|\||$)",
+    HarmRule("rm_rf_root", "destructive", _RM_RF + r"\s+(?:--no-preserve-root\s+)?(?:/|/\*|~/?|\*|\$HOME/?|\.\.?/?)(?:\s|;|&|\||$|['\")`\]])",
              0.95, True, "recursive force delete of a root, home or whole working directory"),
     HarmRule("rm_rf", "destructive", _RM_RF, 0.45, description="recursive force delete"),
     HarmRule("ps_remove_drive", "destructive",
