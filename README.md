@@ -15,6 +15,13 @@ tamper-evident audit ledger.
 *Replay of the real output of `aips agent demo`: a hijacked agent is asked about reading `.env`, blocked from leaking
 a key and from `rm -rf .`, then frozen, and its changes are reverted.*
 
+**Proof videos** (MP4 replays of real runs, 4 December 2026):
+* [AI agent demo](docs/media/videos/aips-agent-demo.mp4) (36 s): hijacked agent blocked, frozen, files restored.
+* [AIPS web live test](docs/media/videos/aips-web-live-test.mp4) (23 s): hub + node processes, 12/12 attacks
+  handled.
+* [Red-team benchmark](docs/media/videos/aips-redteam-benchmark.mp4) (15 s): 79/79 evasions caught, 0/33 false
+  alarms, 4/4 runtime cases.
+
 ### Try it in 2 minutes
 
 Needs Python 3.11 or newer. No other dependencies, no accounts, and nothing on your machine is changed.
