@@ -256,8 +256,9 @@ def _strip_html(s: str) -> str:
 def parse_feed(xml_bytes: bytes, source: str = "postmortem") -> list[IncidentReport]:
     if len(xml_bytes) > MAX_BYTES:
         raise ValueError("feed too large")
-    if b"<!ENTITY" in xml_bytes[:4096].upper():
-        raise ValueError("feeds declaring XML entities are rejected")
+    head = xml_bytes.upper()
+    if b"<!ENTITY" in head or b"<!DOCTYPE" in head:                   # anywhere, not only near the start
+        raise ValueError("feeds with a DOCTYPE or XML entities are rejected")
     root = ET.fromstring(xml_bytes)
     out = []
     for item in root.iter("item"):

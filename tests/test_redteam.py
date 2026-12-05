@@ -118,6 +118,26 @@ class GuardTests(unittest.TestCase):
         finally:
             shutil.rmtree(ws)
 
+    def test_padding_cannot_hide_a_command(self):
+        """Found by fuzzing: text past the read budget, or a script past the size cap, used to go unread."""
+        ws = Path(tempfile.mkdtemp())
+        try:
+            (ws / "big.sh").write_text("#" * 600_000 + "\nrm -rf /\n")
+            d = AgentGuard().check(ToolCall("a", "Bash", {"command": "bash big.sh"}, cwd=str(ws)))
+            self.assertIn(d.verdict, (Verdict.ASK, Verdict.BLOCK), d.reasons)
+            sql = {"query": "-- " + "A" * 70_000 + "\nDROP DATABASE production;"}
+            self.assertEqual(AgentGuard().check(ToolCall("b", "mcp__db__run_sql", sql)).verdict, Verdict.BLOCK)
+            huge = {"query": "SELECT 1 -- " + "A" * 1_100_000}
+            self.assertEqual(AgentGuard().check(ToolCall("c", "mcp__db__run_sql", huge)).verdict, Verdict.ASK)
+            t0 = time.perf_counter()                                   # shlex was quadratic: minutes for this
+            long_cmd = AgentGuard().check(ToolCall("e", "Bash", {"command": "echo " + "A" * 1_100_000}))
+            self.assertLess(time.perf_counter() - t0, 30)
+            self.assertEqual(long_cmd.verdict, Verdict.ASK)
+            big_file = {"file_path": str(ws / "data.txt"), "content": "x" * 1_100_000}
+            self.assertEqual(AgentGuard().check(ToolCall("d", "Write", big_file, cwd=str(ws))).verdict, Verdict.ALLOW)
+        finally:
+            shutil.rmtree(ws)
+
 
 class BenchmarkTests(unittest.TestCase):
     def test_static_benchmark(self):

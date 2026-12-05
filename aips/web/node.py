@@ -31,6 +31,8 @@ class WebClient:
                  timeout: float = 30.0):
         self.cred = cred
         self.hub = (hub_url or cred.hub).rstrip("/")
+        if not self.hub.startswith(("http://", "https://")):
+            raise ValueError("the hub URL must be http:// or https://")
         self.timeout = timeout
         self._ctx = ssl.create_default_context(cafile=cafile) if self.hub.startswith("https") else None
 

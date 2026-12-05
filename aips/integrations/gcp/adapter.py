@@ -170,7 +170,7 @@ class GcpAdapter(InfrastructureAdapter):
                 self._op(c.patch(f"{c.compute}/global/firewalls/{name}", patch))
                 restored.append(name)
         net = req.target[len("net-"):]
-        added = [n for n, r in live.items() if n not in b.config and not managed_by_aips(n) and not r.get("disabled")
+        added = [n for n, r in live.items() if n not in b.config and not managed_by_aips(r) and not r.get("disabled")
                  and r.get("network", "").rsplit("/", 1)[-1] == net]
         for name in added:
             # a rule that was not part of the known-good state is DISABLED (kept for forensics, reversible),

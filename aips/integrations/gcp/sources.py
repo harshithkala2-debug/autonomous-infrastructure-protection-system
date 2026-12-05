@@ -17,6 +17,7 @@ Each part is independent: a missing permission or disabled API disables that par
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from datetime import datetime, timezone
@@ -66,15 +67,17 @@ def normalize_action(service: str, method: str) -> str:
 def audit_details(p: dict[str, Any]) -> dict[str, Any]:
     """What an audited call created or changed - what a later revert needs. Only identifiers are kept,
     never key material (Google does not log private keys)."""
-    resp = p.get("response") or {}
+    resp = p.get("response") if isinstance(p.get("response"), dict) else {}
     out: dict[str, Any] = {"service": p.get("serviceName", ""), "method": p.get("methodName", "")}
     for k in ("email", "name"):
         if isinstance(resp.get(k), str):
             out[f"response_{k}"] = resp[k]
     deltas = []
-    for holder in (p.get("serviceData") or {}, p.get("metadata") or {}):
-        for d in (holder.get("policyDelta") or {}).get("bindingDeltas", []):
-            if d.get("role") and d.get("member"):
+    for holder in (p.get("serviceData"), p.get("metadata")):
+        if not isinstance(holder, dict) or not isinstance(holder.get("policyDelta"), dict):
+            continue
+        for d in holder["policyDelta"].get("bindingDeltas") or []:
+            if isinstance(d, dict) and d.get("role") and d.get("member"):
                 deltas.append({"action": d.get("action", ""), "role": d["role"], "member": d["member"]})
     if deltas:
         out["binding_deltas"] = deltas
@@ -99,7 +102,7 @@ class GcpTelemetrySource(TelemetrySource):
         self._seen_findings: set[str] = set()
         self.errors: dict[str, str] = {}
         self.on_topology: Callable[[GcpTopology], Any] | None = None   # e.g. merge new assets into the inventory
-        self.stats = {"access_events": 0, "scc_findings": 0, "metric_points": 0}
+        self.stats = {"access_events": 0, "scc_findings": 0, "metric_points": 0, "malformed_audit_entries": 0}
 
     # ------------------------------------------------------------------ parts
     def _topo(self, now: float) -> GcpTopology:
@@ -165,20 +168,38 @@ class GcpTelemetrySource(TelemetrySource):
         for e in self.c.pages(f"{LOGGING}/entries:list", "entries", method="POST",
                               body={"resourceNames": [f"projects/{self.c.project}"], "filter": flt,
                                     "orderBy": "timestamp asc", "pageSize": 500}):
-            p = e.get("protoPayload", {})
-            who = p.get("authenticationInfo", {}).get("principalEmail")
-            if not who:
+            try:
+                ev = self._access_event(e, now)
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                self.stats["malformed_audit_entries"] += 1      # counted, skipped; the rest of the batch still counts
                 continue
-            ts = parse_ts(e.get("timestamp", rfc3339(now)))
-            newest = max(newest, ts)
-            obs.events.append({
-                "type": "access", "identity": who,
-                "action": normalize_action(p.get("serviceName", ""), p.get("methodName", "")),
-                "resource": p.get("resourceName", ""), "source_ip": p.get("requestMetadata", {}).get("callerIp"),
-                "success": int(p.get("status", {}).get("code", 0) or 0) == 0, "ts": ts,
-                "session": None, "details": audit_details(p)})
+            if ev is None:
+                continue
+            newest = max(newest, ev["ts"])
+            obs.events.append(ev)
             self.stats["access_events"] += 1
         self._audit_since = newest
+
+    @staticmethod
+    def _access_event(e: Any, now: float) -> dict[str, Any] | None:
+        p = e.get("protoPayload") or {}
+        if not isinstance(p, dict):
+            raise TypeError("protoPayload is not an object")
+        who = (p.get("authenticationInfo") or {}).get("principalEmail")
+        if not who:
+            return None
+        if not isinstance(who, str):
+            raise TypeError("principalEmail is not a string")
+        ts = parse_ts(str(e.get("timestamp") or rfc3339(now)))
+        if not math.isfinite(ts):
+            raise ValueError("timestamp is not finite")
+        status = p.get("status") or {}
+        code = status.get("code", 0) if isinstance(status, dict) else 1
+        ip = (p.get("requestMetadata") or {}).get("callerIp")
+        return {"type": "access", "identity": who,
+                "action": normalize_action(str(p.get("serviceName") or ""), str(p.get("methodName") or "")),
+                "resource": str(p.get("resourceName") or ""), "source_ip": ip if isinstance(ip, str) else None,
+                "success": int(code or 0) == 0, "ts": ts, "session": None, "details": audit_details(p)}
 
     def _scc(self, obs: Observation, topo: GcpTopology) -> None:
         url = f"{SCC}/projects/{self.c.project}/sources/-/locations/global/findings"
@@ -218,7 +239,7 @@ class GcpTelemetrySource(TelemetrySource):
         for r in topo.firewalls:
             net = f"net-{r.get('network', '').rsplit('/', 1)[-1]}"
             nets.setdefault(net, {})
-            if not r.get("disabled") and not managed_by_aips(r["name"]):
+            if not r.get("disabled") and not managed_by_aips(r):
                 nets[net][r["name"]] = firewall_config(r)
         obs.configs.update(nets)
         for part, enabled, fn in (("monitoring", self.monitoring, lambda: self._metrics(obs, topo, now)),

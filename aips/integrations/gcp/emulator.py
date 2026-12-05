@@ -64,12 +64,15 @@ class FakeGcp:
                            "members": members, "tags": list(tags or [])}
 
     def add_firewall(self, name: str, ports: list[str], source: str = "0.0.0.0/0", tags: list[str] | None = None,
-                     priority: int = 1000, network: str = "default", deny: bool = False) -> None:
+                     priority: int = 1000, network: str = "default", deny: bool = False,
+                     description: str = "") -> None:
         rule = {"name": name, "network": f"projects/{self.project}/global/networks/{network}",
                 "direction": "INGRESS", "priority": priority, "sourceRanges": [source], "disabled": False,
                 ("denied" if deny else "allowed"): [{"IPProtocol": "tcp", "ports": ports}]}
         if tags:
             rule["targetTags"] = tags
+        if description:
+            rule["description"] = description
         self.firewalls[name] = rule
 
     def add_service_account(self, email: str) -> None:

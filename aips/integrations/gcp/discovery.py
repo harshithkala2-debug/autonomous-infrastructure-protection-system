@@ -132,8 +132,14 @@ def exposed_ports(inst: GcpInstance, firewalls: list[dict[str, Any]]) -> list[in
     return exposed
 
 
-def managed_by_aips(rule_name: str) -> bool:
-    return rule_name.startswith("aips-")
+def managed_by_aips(rule: dict[str, Any] | str) -> bool:
+    """A firewall rule AIPS itself created. The name alone is not trusted (anyone can call a rule
+    ``aips-...``): AIPS only ever creates DENY rules with an ``AIPS`` description, so a rule that allows
+    anything, or lacks that description, is judged like any other rule."""
+    if isinstance(rule, str):
+        return False                                   # a bare name proves nothing
+    return (str(rule.get("name", "")).startswith("aips-") and str(rule.get("description", "")).startswith("AIPS")
+            and not rule.get("allowed") and bool(rule.get("denied")))
 
 
 class GcpDiscovery:

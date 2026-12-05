@@ -213,6 +213,13 @@ class ActionDispatcher:
         return res
 
     def rollback(self, result: ActionResult) -> ActionResult:
+        try:
+            return self._rollback(result)
+        except Exception as exc:  # noqa: BLE001 - a failed undo is reported, it must not stop the control loop
+            return ActionResult(result.action_id, result.kind + ".rollback", result.target, False,
+                                f"{type(exc).__name__}: {exc}")
+
+    def _rollback(self, result: ActionResult) -> ActionResult:
         if result.dry_run:
             return ActionResult(result.action_id, result.kind + ".rollback", result.target, True, "dry-run")
         rh = next((h for p, h in self.rollback_handlers.items() if result.kind.startswith(p)), None)

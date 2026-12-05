@@ -17,8 +17,33 @@
   under the tracer.
 * **Red-team:** 85/85 caught (6 new trace-evasion cases), 0/36 false alarms, 6/6 runtime cases (new: pipeline,
   child process).
-* **Tests:** 188 in total (new: pipelines and children traced, isolated flags, cross-process lock, kernel
-  confinement for non-Python programs, kernel network block, tracer files not writable).
+* **Hardening review.** New `tests/test_hardening.py` (41 tests) attacks the core control loop in ten areas:
+  unauthorised IAM changes, manipulated observations, conflicting decisions, Level 3 bypasses, failed rollbacks,
+  races, the kill switch, false blocks, malformed input and partial failures. 16 of them failed on the code
+  before this release; all are fixed:
+  * a principal nobody registered could grant itself `roles/owner` unnoticed, and project-level `SetIamPolicy`
+    wasn't treated as privilege-sensitive; privileged grants are now always weighed;
+  * a firewall rule was trusted as AIPS's own just because its name started with `aips-`; now only DENY rules
+    with AIPS's description are;
+  * NaN or infinite metric values went into the detectors' history; they're now rejected and counted;
+  * an approval could be granted after it expired; `Alice` and `alice` counted as two people for the two-person
+    rule;
+  * an approval granted before the kill switch was engaged still ran afterwards; it now needs confirming again;
+  * a rollback that raised an exception stopped the control loop; a failed rollback is now audited
+    (`rollback.failed`) and humans are told that manual action is needed;
+  * the API took `"engaged": "false"` as true; it now requires a real boolean. New agent rule `aips_control`
+    stops an agent from calling the kill switch, approval or release endpoints, or editing AIPS's records;
+  * one malformed Cloud Audit Log entry made the whole batch fail on every poll; bad entries are now skipped and
+    counted;
+  * a half-written last line in the audit log (crash or power cut) stopped AIPS from starting; it's now cut
+    off and kept aside, and a damaged line in the middle is reported by `verify` instead of crashing.
+* **Fuzzing and static analysis.** Hypothesis fuzzing (guard, deobfuscator, script analysis, tracer wrapper)
+  found no crash or hang. It did find that a script over 512 KB, or a tool call over the read budget, went
+  unread; both now need human approval. Bandit findings fixed: feeds with any DOCTYPE are rejected (not only in
+  the first 4 KB), and hub and probe URLs must be http(s).
+* **CI:** the web tests no longer guess how long to wait (a Windows timing flake); skip reasons are printed, which
+  shows the Landlock and `sandbox-exec` tests really run on Linux and macOS.
+* **Tests:** 230 in total.
 
 ## 1.7.0
 

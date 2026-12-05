@@ -328,6 +328,14 @@ def analyse_command(texts: Iterable[str], cwd: str | None, judge: Callable[[str]
                 p = p if p.is_absolute() else base / p
                 code = _read(p)
                 if code is None:
+                    try:
+                        too_big = p.is_file() and p.stat().st_size > MAX_SCRIPT_BYTES
+                    except OSError:
+                        too_big = False
+                    if too_big:                                  # fail closed: can't read it all, so a human decides
+                        out.append((0.65, f"[script] {p.name} is too large to inspect "
+                                          f"(over {MAX_SCRIPT_BYTES // 1024} KB), so it needs approval",
+                                    "obfuscation", False))
                     continue
                 name = p.name
                 suffix = p.suffix.lower()

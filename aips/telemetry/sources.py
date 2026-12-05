@@ -123,6 +123,8 @@ class HostTelemetrySource(TelemetrySource):
                     pass
                 ok = True
             elif spec["type"] == "http":
+                if not str(spec["url"]).startswith(("http://", "https://")):
+                    raise ValueError("probe URL must be http:// or https://")
                 req = urllib.request.Request(spec["url"], headers={"User-Agent": "aips-probe/1.0"})
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310 - operator configured
                     ok = resp.status == int(spec.get("expect", 200))

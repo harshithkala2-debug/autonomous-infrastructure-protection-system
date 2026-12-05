@@ -79,6 +79,7 @@ before any code existed. It sets out the architecture that every later version b
 | Author | Claude |
 |---|---|
 | Brought in outside criticism (the pipeline gap, user-space-only enforcement on Linux/macOS, synthetic tests) and directed that the real gaps be fixed, tested and released before replying. | Implemented kernel confinement on Linux (Landlock) and macOS (`sandbox-exec`), traced every Python process (pipelines and children) with a cross-process lock, protected the tracer's own files, and added the `trace_evasion` rule. Testing found a cmd.exe chaining bug, which was fixed. |
+| Brought in an outside list of ten areas to attack (IAM, observations, conflicts, Level 3 bypass, rollback, races, kill switch, false blocks, malformed input, partial failure) and directed third-party testing and fixing until clean before release. | Wrote 41 hard tests for the ten areas (16 failed on the old code), ran Hypothesis fuzzing and Bandit, and fixed every defect found (IAM escalation, disguised firewall rules, approval expiry and spelling, kill-switch race, rollback crash, torn audit log, malformed audit entries, oversized input). |
 
 ---
 
@@ -86,7 +87,7 @@ before any code existed. It sets out the architecture that every later version b
 
 | Author | Claude |
 |---|---|
-| Concept and architecture (the concept document) | Source code (about 13,800 lines of Python) and automated tests (153) |
+| Concept and architecture (the concept document) | Source code (about 16,000 lines of Python) and automated tests (230) |
 | Product direction for every release: the layer mesh, experience, strategy exploration, Google Cloud, AI agent protection, the AIPS web, the hybrid sandbox and machine learning | Turning each specification into a working, tested implementation |
 | Design decisions and trade-offs | Simulator, benchmark and live test execution, with recorded evidence |
 | Accounts, access, approvals and the decision to publish | Documentation and the field test reports |

@@ -128,10 +128,23 @@ class AuthorizationPolicy:
         self.config = config or PolicyConfig()
         self.catalog = dict(catalog or DEFAULT_CATALOG)
         self.clock = clock or SystemClock()
-        self.kill_switch = False
+        self._kill_switch = False
+        self.kill_switch_since: float = float("-inf")    # when it was last engaged
         self._history: dict[tuple[str, str], deque[float]] = defaultdict(deque)
         self._global: deque[float] = deque()
         self._lock = threading.Lock()
+
+    @property
+    def kill_switch(self) -> bool:
+        return self._kill_switch
+
+    @kill_switch.setter
+    def kill_switch(self, engaged: bool) -> None:
+        if not isinstance(engaged, bool):
+            raise TypeError("kill switch state must be True or False")
+        if engaged and not self._kill_switch:
+            self.kill_switch_since = self.clock.now()
+        self._kill_switch = engaged
 
     def spec(self, kind: str) -> ActionSpec | None:
         return self.catalog.get(kind)
@@ -244,8 +257,12 @@ class ApprovalQueue:
         return out
 
     def approve(self, approval_id: str, approver: str, note: str = "") -> Approval:
+        approver = _approver(approver)
         with self._lock:
             a = self._items[approval_id]
+            now = self.clock.now()
+            if a.status == ApprovalStatus.PENDING and now - a.created_at > a.ttl_seconds:
+                a.status, a.decided_at, a.note = ApprovalStatus.EXPIRED, now, "expired without decision"
             if a.status != ApprovalStatus.PENDING:
                 raise ValueError(f"approval {approval_id} is {a.status.value}")
             if approver in a.approvers:
@@ -258,6 +275,7 @@ class ApprovalQueue:
             return a
 
     def reject(self, approval_id: str, approver: str, note: str = "") -> Approval:
+        approver = _approver(approver)
         with self._lock:
             a = self._items[approval_id]
             if a.status != ApprovalStatus.PENDING:
@@ -265,3 +283,10 @@ class ApprovalQueue:
             a.status, a.decided_at, a.note = ApprovalStatus.REJECTED, self.clock.now(), note
             a.approvers.append(approver)
             return a
+
+
+def _approver(name: Any) -> str:
+    """One person, one identity: 'Alice', ' alice ' and 'ALICE' are the same approver (two-person rule)."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("an approver name is required")
+    return " ".join(name.split()).casefold()

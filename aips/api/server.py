@@ -136,7 +136,10 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
     @route("POST", "/killswitch")
     def killswitch(q, b):
         need(b, "by")
-        aips.set_kill_switch(bool(b.get("engaged", True)), b["by"], b.get("reason", ""))
+        engaged = b.get("engaged", True)
+        if not isinstance(engaged, bool):
+            raise ValueError("'engaged' must be true or false")      # "false" as a string must not be guessed at
+        aips.set_kill_switch(engaged, b["by"], b.get("reason", ""))
         return {"kill_switch": aips.policy.kill_switch}
 
     @route("POST", "/access-events")

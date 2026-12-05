@@ -174,7 +174,7 @@ class SourceTests(unittest.TestCase):
 
     def test_aips_rules_and_disabled_rules_are_not_drift_state(self):
         g = project()
-        g.add_firewall("aips-block-4444-x", ["4444"], deny=True, priority=100)
+        g.add_firewall("aips-block-4444-x", ["4444"], deny=True, priority=100, description="AIPS: block port")
         g.add_firewall("old", ["8080"])
         g.firewalls["old"]["disabled"] = True
         obs = GcpTelemetrySource(client(g)).collect(T0)

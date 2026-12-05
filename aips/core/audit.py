@@ -46,6 +46,8 @@ class AuditLedger:
         self.clock = clock or SystemClock()
         self._lock = threading.Lock()
         self._records: list[AuditRecord] = []
+        self.load_errors: list[str] = []
+        self.recovered_torn = False
         if self.path and self.path.exists():
             self._records = list(self._load())
 
@@ -59,11 +61,25 @@ class AuditLedger:
     # -- persistence ---------------------------------------------------------
     def _load(self) -> Iterator[AuditRecord]:
         assert self.path is not None
-        with self.path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if line:
-                    yield AuditRecord(**json.loads(line))
+        raw = self.path.read_bytes()
+        if raw and not raw.endswith(b"\n"):
+            # the last write never finished (crash or power loss): keep the fragment aside for forensics and cut
+            # it off, so the next record starts on a clean line. Complete records are untouched.
+            cut = raw.rfind(b"\n") + 1
+            self.path.with_name(self.path.name + ".torn").write_bytes(raw[cut:])
+            with self.path.open("r+b") as fh:
+                fh.truncate(cut)
+            self.recovered_torn = True
+            raw = raw[:cut]
+        for n, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), start=1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                yield AuditRecord(**json.loads(line))
+            except (ValueError, TypeError) as exc:
+                # a damaged complete line is tampering or disk damage: AIPS keeps protecting, verify() reports it
+                self.load_errors.append(f"line {n}: {type(exc).__name__}")
 
     def _persist(self, rec: AuditRecord) -> None:
         if not self.path:
@@ -98,6 +114,8 @@ class AuditLedger:
 
     def verify(self) -> tuple[bool, int | None, str]:
         """Return (ok, first_bad_seq, reason)."""
+        if self.load_errors:
+            return False, None, f"unreadable record(s) in the ledger file: {', '.join(self.load_errors[:5])}"
         prev = GENESIS
         with self._lock:
             recs = list(self._records)

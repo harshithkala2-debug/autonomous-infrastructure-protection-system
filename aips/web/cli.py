@@ -25,6 +25,8 @@ def _passphrase(args, prompt: str = "Human passphrase: ", confirm: bool = False)
 
 
 def _local(url: str, path: str, body: dict | None = None):
+    if not url.startswith(("http://", "https://")):
+        raise SystemExit("the hub URL must be http:// or https://")
     req = urllib.request.Request(url.rstrip("/") + path, method="POST" if body is not None else "GET",
                                  data=json.dumps(body).encode() if body is not None else None)
     try:

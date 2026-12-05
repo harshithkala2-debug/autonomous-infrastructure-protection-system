@@ -385,8 +385,21 @@ class Level1Fleet:
     detectors: list[Detector]
     history: MetricHistory = field(default_factory=MetricHistory)
     stats: dict[str, DetectorStats] = field(default_factory=lambda: defaultdict(DetectorStats))
+    rejected_samples: int = 0
 
     def run(self, obs: Observation, inventory: Inventory, baselines: DesiredStateStore, now: float) -> list[Finding]:
+        clean = []
+        for m in obs.metrics:
+            try:
+                ok = math.isfinite(float(m.value)) and math.isfinite(float(m.ts))
+            except (TypeError, ValueError):
+                ok = False
+            if ok:
+                clean.append(m)
+            else:
+                self.rejected_samples += 1          # a broken or spoofed source must not poison the baselines
+        if len(clean) != len(obs.metrics):
+            obs.metrics = clean
         for m in obs.metrics:
             self.history.add(m.asset_id, m.metric, m.ts, m.value)
         ctx = DetectionContext(inventory, baselines, self.history, now)

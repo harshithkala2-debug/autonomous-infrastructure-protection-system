@@ -26,7 +26,11 @@ from typing import Any, Callable
 
 from ..core.models import Category, Evidence, Finding, Severity, new_id
 
-SENSITIVE_ACTIONS = ("iam.*", "*.delete", "secrets.*", "kms.*", "*.export", "billing.*", "audit.disable")
+SENSITIVE_ACTIONS = ("iam.*", "*.delete", "secrets.*", "kms.*", "*.export", "billing.*", "audit.disable",
+                     "*.setiampolicy", "*.setiampermissions", "logging.deletesink", "logging.updatesink")
+# roles that hand over control of a project or of other identities
+PRIVILEGED_ROLES = ("roles/owner", "roles/editor", "roles/*admin*", "roles/iam.*", "roles/resourcemanager.*",
+                    "roles/securitycenter.*", "roles/logging.configwriter")
 
 
 @dataclass
@@ -307,6 +311,14 @@ class IdentityGuard:
             if prof.rate_ewma > 0 and rate > 5 * max(prof.rate_ewma, 1.0):
                 indicators.append((0.2, f"request rate {rate:.0f}/min is >5x the usual {prof.rate_ewma:.1f}"))
 
+        grants = [d for d in (ev.details or {}).get("binding_deltas", []) or []
+                  if isinstance(d, dict) and str(d.get("action", "ADD")).upper() == "ADD"
+                  and any(fnmatch.fnmatch(str(d.get("role", "")).lower(), p) for p in PRIVILEGED_ROLES)]
+        if grants and ev.success:
+            g0 = grants[0]
+            indicators.append((0.6, f"grants privileged role {g0.get('role')} to {g0.get('member')}"))
+            if prof.events < cfg.learn_min_events:
+                indicators.append((0.35, "identity has no behaviour history yet"))
         if indicators and any(fnmatch.fnmatch(ev.action, p) for p in SENSITIVE_ACTIONS):
             indicators.append((0.15, f"{ev.action} is a privilege-sensitive action"))
 

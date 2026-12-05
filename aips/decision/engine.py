@@ -494,6 +494,19 @@ class DecisionEngine:
         if ap is None or ap.status == ApprovalStatus.PENDING:
             return
         rt.waiting = None
+        if (ap.status == ApprovalStatus.APPROVED and self.policy.kill_switch and ap.request.kind != "notify.humans"
+                and (ap.decided_at if ap.decided_at is not None else float("-inf")) <= self.policy.kill_switch_since):
+            # approved before the kill switch was engaged: the human decided in a different situation, so it
+            # must be confirmed again rather than run while autonomy is suspended
+            fresh = self.approvals.submit(ap.request, "kill switch engaged after this was approved; confirm again",
+                                          ap.approvals_required)
+            rt.waiting = fresh.id
+            if fresh.id not in inc.pending_approvals:
+                inc.pending_approvals.append(fresh.id)
+            inc.status = IncidentStatus.AWAITING_APPROVAL
+            self._event(inc, "approval_superseded", f"{ap.id} predates the kill switch; re-approval {fresh.id} needed",
+                        {"approval": fresh.id})
+            return
         if ap.status == ApprovalStatus.APPROVED:
             self._event(inc, "approval_granted", f"{ap.id} by {', '.join(ap.approvers)}")
             if not self._precheck(inc, rt, ap.request.kind):
@@ -583,20 +596,27 @@ class DecisionEngine:
 
     def _fail(self, inc: Incident, why: str, event: str = "failed") -> None:
         inc.status = IncidentStatus.FAILED
-        rolled = 0
+        rolled, stuck = 0, []
         for res in reversed(inc.actions):
             if res.success and res.rollback and not res.dry_run and res.kind not in CONTAINMENT_KINDS \
                     and not res.kind.startswith(("traffic.", "notify.")):
                 rb = self.dispatcher.rollback(res)
-                rolled += 1
+                rolled += rb.success
                 inc.log(self.clock.now(), self._actor(inc), "rollback",
-                        f"{res.kind} on {res.target}: {'ok' if rb.success else 'FAILED'}")
+                        f"{res.kind} on {res.target}: {'ok' if rb.success else 'FAILED ' + rb.detail}")
+                if not rb.success:
+                    stuck.append(f"{res.kind} on {res.target}")
+                    self.audit.append(self._actor(inc), "rollback.failed",
+                                      {"incident": inc.id, "action": res.action_id, "kind": res.kind,
+                                       "target": res.target, "detail": rb.detail})
+        if stuck:
+            why += f"; ROLLBACK FAILED for {', '.join(stuck)}: manual action needed"
         for k in [k for k, v in self.active_by_key.items() if v == inc.id]:
             self.active_by_key.pop(k, None)
             self.failed_by_key[k] = inc.id
         lead = "Dry run" if event == "dry_run_handoff" else "Automation could not resolve"
         self._notify(inc, f"{lead}: {inc.signal} on {inc.asset_id}: {why}", Severity.HIGH)
-        self._event(inc, event, why, {"rolled_back": rolled})
+        self._event(inc, event, why, {"rolled_back": rolled, "rollback_failed": stuck})
 
     def _notify(self, inc: Incident, message: str, sev: Severity | None = None) -> None:
         req = ActionRequest("notify.humans", inc.asset_id,

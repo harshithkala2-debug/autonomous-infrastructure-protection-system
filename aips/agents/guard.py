@@ -193,10 +193,16 @@ class _Parsed:
     urls: list[str]
     shell: str = ""             # the command as given (shell calls)
     expansion: Expansion = field(default_factory=Expansion)   # what it unfolds to
+    truncated: bool = False     # the call held more text than the guard reads
+
+
+TEXT_BUDGET = 1_000_000          # characters of a call the rules read; past this, non-file calls need approval
 
 
 def _strings(x: Any, out: list[str], budget: list[int]) -> None:
     if budget[0] <= 0:
+        if x:                                            # something is left unread
+            budget[0] = min(budget[0], -1)
         return
     if isinstance(x, str):
         out.append(x[:budget[0]])
@@ -217,6 +223,8 @@ def _base_tool(tool: str) -> str:
 
 
 def _split(cmd: str) -> list[str]:
+    if len(cmd) > 20_000:                     # shlex is quadratic in token length: a huge command must not stall the guard
+        return cmd.split()
     try:
         return shlex.split(cmd, posix=os.name != "nt")
     except ValueError:
@@ -258,7 +266,9 @@ class AgentGuard:
         tool, args = _base_tool(call.tool), call.args or {}
         cwd = Path(call.cwd) if call.cwd else None
         strings: list[str] = []
-        _strings(args, strings, [60_000])
+        budget = [TEXT_BUDGET]
+        _strings(args, strings, budget)
+        truncated = budget[0] < 0
         full = "\n".join(strings)
 
         def resolve(p: str) -> Path:
@@ -336,7 +346,7 @@ class AgentGuard:
         else:
             text = full
         return _Parsed(intent, text, full, _dedupe(paths), _dedupe(write_paths), _dedupe(create_ok), urls,
-                       shell_text or "", expansion)
+                       shell_text or "", expansion, truncated)
 
     # ----------------------------------------------------------------------------------------- decision
     def check(self, call: ToolCall) -> AgentDecision:
@@ -435,6 +445,9 @@ class AgentGuard:
             p_benign *= (1 - w)
         risk = round(1 - p_benign, 3)
         groups = {g for _, _, g, _ in ind}
+
+        if (parsed.truncated and parsed.intent in ("mutate", "network", "other")) or len(parsed.shell) > TEXT_BUDGET:
+            force_ask.append(f"the call carries more than {TEXT_BUDGET:,} characters, too much to inspect fully")
 
         taint = self.store.tainted(call.session_id)
         if taint and (parsed.intent in ("shell", "network", "delete", "mutate") or risk >= cfg.flag_risk):

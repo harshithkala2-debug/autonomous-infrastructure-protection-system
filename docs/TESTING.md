@@ -17,7 +17,8 @@ python -m pytest            # or: python -m unittest discover -s tests -t .
 | `tests/test_agents.py` | AI agent guard: 27 harmful commands blocked, risky ones sent to a human, 21 ordinary developer commands untouched, file content not mistaken for commands, scope/policy/domains, exfiltration after reading secrets; loops → block → freeze, error storms, prompt-injection taint, freeze persisting across processes; checkpoint + revert of changed/deleted/created files, legitimate earlier work kept, corrupted checkpoint refused, undo of a revert; Claude Code hook answers, failure mode, settings merge; Level 3 freeze + revert through the policy, kill switch, demo, HTTP API |
 | `tests/test_web.py` | AIPS web: trust domain (outsiders, forged keys, tampered bodies, replay, clock skew, revocation, re-issue, impostor hub); human lock (passphrase never stored, forged approvals, action binding, expiry, single use, capped back-off, recovery); storage (versions, index tamper, retention); live HTTP hub + nodes (roles, replication, self-healing, lying replica quarantined, remote sandbox, forged result, approvals); orchestrator (failover, least-loaded routing, telemetry anomaly); sandbox (copy, secret stripping, timeout, memory cap, Windows low integrity, hybrid block/route/promote/revert); ML (unseen commands, learning, save/load, guard evidence, Isolation Forest); the full live demo |
 | `tests/test_zerotrust.py` | zero-trust gates: tokens only for manifest doors; forged, edited, replayed, expired and re-bound tokens rejected; quorum (single compromised or tricked guard has no effect, two failing guards block); critical veto; EVM-style lock in both orders and explicit opt-out; forgery collapses trust until a human reset; ledger persistence; the full 15-scenario attack suite |
-| `tests/test_redteam.py` | evasion resistance: deobfuscation (quoting, IFS, braces, variables in sh/cmd/PowerShell, base64, hex, escapes, rev, PowerShell encoding and concatenation), no blow-up on hostile input; Python script analysis (aliases, subprocess, os.system, exfiltration, base64 exec, env-var paths) and its benign twins; bounded checkpoint walk; the full red-team corpus (every harmful caught, no benign stopped); runtime tracing in the sandbox (writes outside the jail refused, inline `-c` traced, normal scripts unaffected, pipelines left to OS isolation) |
+| `tests/test_redteam.py` | evasion resistance: deobfuscation (quoting, IFS, braces, variables in sh/cmd/PowerShell, base64, hex, escapes, rev, PowerShell encoding and concatenation), no blow-up on hostile input; Python script analysis (aliases, subprocess, os.system, exfiltration, base64 exec, env-var paths) and its benign twins; bounded checkpoint walk; the full red-team corpus (every harmful caught, no benign stopped); runtime tracing in the sandbox (writes outside the jail refused, inline `-c` traced, normal scripts unaffected, pipelines and child processes traced, cross-process lock, kernel confinement); padding can't hide a command |
+| `tests/test_hardening.py` | outside review list, 41 tests: unauthorised IAM grants (unknown principal, project `SetIamPolicy`, end to end in the emulator); disguised `aips-` firewall rules, NaN/inf metrics; containment vs availability, Level 2 limits; expired approvals, two-person rule spelling, declared risk; rollback exceptions, failed-rollback escalation, bounded retries; approvals from before the kill switch, concurrent approvals, cleared conditions; kill switch API, agent access to control endpoints; false blocks (status reads, normal services, ordinary IAM grants, healthy systems); malformed audit entries and access events; torn audit writes, damaged lines, broken sources and detectors |
 | `tests/test_system.py` | all 17 scenarios pass; selected scenarios across extra seeds; determinism; HTTP API (auth, incidents, approvals, metrics, audit verify, access events) |
 
 ## Scenarios and success criteria
@@ -70,6 +71,28 @@ See [FIELD_TEST_GCP.md](FIELD_TEST_GCP.md):
 [AIPS_Field_Test_Report.pdf](AIPS_Field_Test_Report.pdf) (24 pages). It has claims C1–C11, each tied to raw evidence
 E1–E19 (sanitised, quoted in full, SHA-256 fingerprinted). It covers the Google Cloud and Claude Code field
 tests, the test suite and the benchmark.
+
+## Hardening review (1.8)
+
+An outside reviewer listed ten areas they would attack. `tests/test_hardening.py` turns each into tests against the
+real control loop (policy, engine, dispatcher, identity guard, Google Cloud emulator, HTTP API, audit ledger). Run
+against the code before 1.8, **16 of 41 failed**; every one is fixed (see [CHANGELOG](../CHANGELOG.md)).
+
+| Area | What the tests do | Defects found and fixed |
+|---|---|---|
+| 1 IAM changes | unknown principal makes itself owner; project `SetIamPolicy`; end to end in the emulator | 2 |
+| 2 L1 observations | backdoor named `aips-...`; NaN and infinite metrics | 2 |
+| 3 L2 conflicts | containment vs restart; freeze vs unfreeze; Level 2 limits | 0 |
+| 4 L3 bypass | expired approval; `Alice` vs `alice`; understated risk | 2 |
+| 5 Rollback | undo that throws; failed undo escalated; retries bounded | 2 |
+| 6 Races | approval from before the kill switch; 20 concurrent approvals; condition cleared while waiting | 1 |
+| 7 Kill switch | API without token or with `"false"`; agent calling control endpoints | 2 |
+| 8 False blocks | status reads, normal service work, ordinary grants, a healthy system | 0 |
+| 9 Malformed input | broken Cloud Audit Log entries; junk access events; short API token | 1 |
+| 10 Partial failure | torn audit write; damaged line; dead source and detector | 2 |
+
+Fuzzing (Hypothesis, thousands of random and hostile inputs) and static analysis (Bandit) were run as well. Their
+findings are in the changelog.
 
 ## Zero-trust attack suite
 
