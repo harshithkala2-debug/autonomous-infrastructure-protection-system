@@ -243,6 +243,26 @@ class WebLiveTests(Tmp):
                 except TrustError:
                     pass                                                 # a quarantined node is shut out
 
+    def drain_in_background(self, cap: float = 90.0):
+        """Keep the nodes working until the test's client call is done (no guessing how many rounds)."""
+        import threading
+        stop = threading.Event()
+
+        def loop():
+            deadline = time.monotonic() + cap
+            while not stop.is_set() and time.monotonic() < deadline:
+                self.drain(1)
+                stop.wait(0.05)
+
+        t = threading.Thread(target=loop, daemon=True)
+        t.start()
+
+        def finish():
+            stop.set()
+            t.join()
+            self.drain(1)                                                # answer anything queued last
+        return finish
+
     def test_status_and_outsider_rejected_over_http(self):
         st = self.client.status()
         self.assertEqual(st["domain"], "home-web")
@@ -266,11 +286,11 @@ class WebLiveTests(Tmp):
         obj = self.dir / "hub" / "storage" / "data" / "objects" / digest[:2] / digest
         os.chmod(obj, 0o600)
         obj.write_bytes(b"AIPS0" + b"ransomware was here")              # attacker corrupts the hub's copy
-        import threading
-        t = threading.Thread(target=self.drain, args=(6,))
-        t.start()
-        info, data = self.client.get("backups/db.sql")
-        t.join()
+        finish = self.drain_in_background()
+        try:
+            info, data = self.client.get("backups/db.sql")
+        finally:
+            finish()
         self.assertTrue(info["repaired"])
         self.assertEqual(data, b"precious data" * 100)
         self.assertIn("storage_corruption", self.signals())
@@ -289,12 +309,12 @@ class WebLiveTests(Tmp):
         hp.write_bytes(b"AIPS0garbage")
         # a replica node that answers a fetch with wrong bytes is lying (or compromised)
         self.nodes["store-a"].execute = lambda job: {"data": base64.b64encode(b"not it").decode()}
-        import threading
-        t = threading.Thread(target=self.drain, args=(6,))
-        t.start()
-        with self.assertRaises(RuntimeError):
-            self.client.get("k")
-        t.join()
+        finish = self.drain_in_background()
+        try:
+            with self.assertRaises(RuntimeError):
+                self.client.get("k")
+        finally:
+            finish()
         self.assertIn("web_node_quarantined", self.signals())
         self.assertTrue(self.hub.nodes["store-a"].quarantined)
         self.assertFalse(self.hub.nodes["store-b"].quarantined)          # it honestly reported its bad copy
@@ -302,11 +322,11 @@ class WebLiveTests(Tmp):
             self.nodes["store-a"].heartbeat()
 
     def test_remote_sandbox_job(self):
-        import threading
-        t = threading.Thread(target=self.drain, args=(10,))
-        t.start()
-        res = self.client.sandbox("echo remote-ok", files={"in.txt": b"x"}, timeout=60)
-        t.join()
+        finish = self.drain_in_background()
+        try:
+            res = self.client.sandbox("echo remote-ok", files={"in.txt": b"x"}, timeout=60)
+        finally:
+            finish()
         self.assertEqual(res["exit_code"], 0, res)
         self.assertIn("remote-ok", res["stdout"])
         self.assertEqual(res["node"], "box-1")

@@ -28,7 +28,7 @@ jobs:
       - name: Lint
         run: ruff check aips tests
       - name: Unit, integration and scenario tests
-        run: python -m pytest -q
+        run: python -m pytest -q -rs
       - name: Demo (all scenarios)
         run: aips demo --scenario all
 
