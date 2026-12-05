@@ -58,6 +58,7 @@ class SandboxLimits:
     network: bool = False
     low_integrity: bool = True
     trace_python: bool = True          # run `python script.py` / `python -c` under runtime audit-hook tracing
+    read_home: bool = False            # Linux/macOS: let the command read files in the user's real home folder
 
 
 @dataclass
@@ -95,6 +96,9 @@ def _snapshot(root: Path) -> dict[str, str]:
         for f in filenames:
             p = Path(dirpath) / f
             try:
+                if p.is_symlink():
+                    out[p.relative_to(root).as_posix()] = "symlink:" + os.readlink(p)
+                    continue
                 out[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
             except OSError:
                 continue
@@ -111,6 +115,8 @@ def _copy_tree(src: Path, dst: Path, budget: int, skip: Callable[[str], bool] | 
             s = Path(dirpath) / f
             if skip is not None and skip((rel / f).as_posix()):
                 continue
+            if s.is_symlink():
+                continue                         # a link could point at a secret outside the workspace: not copied
             try:
                 size = s.stat().st_size
             except OSError:
@@ -348,7 +354,7 @@ class LocalSandbox:
             _copy_tree(Path(workspace), work, self.limits.max_copy_bytes, skip)
         for rel, data in (files or {}).items():
             dest = (work / rel).resolve()
-            if not str(dest).startswith(str(work.resolve())):
+            if not dest.is_relative_to(work.resolve()):
                 raise ValueError(f"file path escapes the jail: {rel}")
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
@@ -464,11 +470,14 @@ def _posix_run(command: str, work: Path, env: dict[str, str], lim: SandboxLimits
     kind, notes = oslock.describe([Path(w) for w in writable], not lim.network)
     iso += notes
     abi = oslock.landlock_abi() if kind == "landlock" else 0
+    home = [str(Path.home())] if not lim.read_home else []
+    keep = oslock.python_paths() + [str(jail)]
+    readable = oslock.read_allowlist(home, keep) if abi and home else None
 
     def limit() -> None:
         if abi:
             # kernel-level: every program started here may write only inside the jail (fails closed)
-            oslock.landlock_restrict(writable, not lim.network, abi)
+            oslock.landlock_restrict(writable, not lim.network, abi, readable)
         mem = lim.memory_mb * 1024 * 1024
         for res, val in ((resource.RLIMIT_AS, mem), (resource.RLIMIT_FSIZE, 256 * 1024 * 1024),
                          (resource.RLIMIT_CPU, int(lim.timeout_s) + 5)):
@@ -484,7 +493,7 @@ def _posix_run(command: str, work: Path, env: dict[str, str], lim: SandboxLimits
 
     argv = ["/bin/sh", "-c", command]
     if kind == "seatbelt":
-        argv = ["sandbox-exec", "-p", oslock.seatbelt_profile(writable, not lim.network)] + argv
+        argv = ["sandbox-exec", "-p", oslock.seatbelt_profile(writable, not lim.network, home, keep)] + argv
     if not lim.network and shutil.which("unshare"):
         probe = subprocess.run(["unshare", "-rn", "true"], capture_output=True, check=False)
         if probe.returncode == 0:
@@ -567,10 +576,18 @@ class HybridSandbox:
         """Copy a job's changes into the real workspace. Each file goes through the guard, which checkpoints it
         first, so ``guard.revert(agent_id)`` can undo the promotion."""
         ws = Path(workspace)
+        ws_real = ws.resolve()
         applied, refused = [], []
         src_root = self.local.workdir(job.job_id) if job.tier == "local" and job.job_id in self.local.jobs else None
         for rel, kind in job.changed.items():
             target = (ws / rel)
+            src = src_root / rel if src_root else None
+            if not target.resolve().is_relative_to(ws_real) or (target.is_symlink() and kind != "deleted"):
+                refused.append(f"{rel}: the real path leaves the workspace (symlink)")
+                continue
+            if src is not None and src.is_symlink():
+                refused.append(f"{rel}: symlinks made in the sandbox are not promoted")
+                continue
             if kind == "deleted":
                 call = ToolCall(agent_id, "Bash", {"command": f'rm "{target}"'}, session_id=session_id, cwd=str(ws))
             else:

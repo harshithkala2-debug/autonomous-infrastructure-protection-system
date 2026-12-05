@@ -511,15 +511,15 @@ class AIPS:
     # ------------------------------------------------------------------ human operations
     def approve(self, approval_id: str, approver: str, note: str = "") -> dict[str, Any]:
         ap = self.approvals.approve(approval_id, approver, note)
-        self.audit.append(approver, "approval.approve", {"approval": approval_id, "status": ap.status.value,
+        self.audit.append(ap.approvers[-1], "approval.approve", {"approval": approval_id, "status": ap.status.value,
                                                          "approvers": ap.approvers, "note": note})
         return {"id": ap.id, "status": ap.status.value, "approvers": ap.approvers,
                 "required": ap.approvals_required}
 
     def reject(self, approval_id: str, approver: str, note: str = "") -> dict[str, Any]:
         ap = self.approvals.reject(approval_id, approver, note)
-        self.audit.append(approver, "approval.reject", {"approval": approval_id, "note": note})
-        return {"id": ap.id, "status": ap.status.value}
+        self.audit.append(ap.rejected_by or approver, "approval.reject", {"approval": approval_id, "note": note})
+        return {"id": ap.id, "status": ap.status.value, "rejected_by": ap.rejected_by}
 
     def set_kill_switch(self, engaged: bool, by: str, reason: str = "") -> None:
         self.policy.kill_switch = engaged

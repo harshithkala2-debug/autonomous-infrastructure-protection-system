@@ -2,10 +2,13 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, "assess/**"]
   pull_request:
+  workflow_dispatch:
 
-# Private repository: keep Actions minutes low (Windows counts x2 and macOS x10 against the free quota).
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}

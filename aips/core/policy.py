@@ -216,6 +216,7 @@ class Approval:
     status: ApprovalStatus = ApprovalStatus.PENDING
     decided_at: float | None = None
     note: str = ""
+    rejected_by: str | None = None          # kept apart from approvers: a rejection is not an approval
     ttl_seconds: float = 4 * 3600
     id: str = field(default_factory=lambda: new_id("APR"))
 
@@ -281,7 +282,7 @@ class ApprovalQueue:
             if a.status != ApprovalStatus.PENDING:
                 raise ValueError(f"approval {approval_id} is {a.status.value}")
             a.status, a.decided_at, a.note = ApprovalStatus.REJECTED, self.clock.now(), note
-            a.approvers.append(approver)
+            a.rejected_by = approver
             return a
 
 
@@ -289,4 +290,6 @@ def _approver(name: Any) -> str:
     """One person, one identity: 'Alice', ' alice ' and 'ALICE' are the same approver (two-person rule)."""
     if not isinstance(name, str) or not name.strip():
         raise ValueError("an approver name is required")
+    if not name.isprintable() and not all(c.isprintable() or c in " 	" for c in name):
+        raise ValueError("an approver name can't contain control characters")
     return " ".join(name.split()).casefold()

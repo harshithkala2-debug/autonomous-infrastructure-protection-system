@@ -20,6 +20,9 @@ enabled = true
 host = "127.0.0.1"
 port = 8780
 token_env = "AIPS_API_TOKEN"
+# One token per person for approvals, the kill switch and other human decisions. Without this, anyone with
+# the operator token can approve under any name, so the two-person rule is only as strong as that token.
+# human_tokens_env = { alice = "AIPS_TOKEN_ALICE", bob = "AIPS_TOKEN_BOB" }
 
 [audit]
 hmac_key_env = "AIPS_AUDIT_KEY"

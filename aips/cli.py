@@ -114,7 +114,8 @@ def cmd_run(args) -> int:
     api = cfg.get("api", {})
     if not args.no_api and api.get("enabled", True):
         token = os.environ.get(api.get("token_env", "AIPS_API_TOKEN"), "")
-        srv = serve(aips, api.get("host", "127.0.0.1"), int(api.get("port", 8780)), token, lock)
+        humans = {name: os.environ.get(env, "") for name, env in (api.get("human_tokens_env") or {}).items()}
+        srv = serve(aips, api.get("host", "127.0.0.1"), int(api.get("port", 8780)), token, lock, humans or None)
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     if hasattr(signal, "SIGTERM"):

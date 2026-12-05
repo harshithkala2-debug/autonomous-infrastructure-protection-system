@@ -36,6 +36,22 @@ class ConfigError(ValueError):
     pass
 
 
+def _local_key(data_dir: Path) -> bytes:
+    """No audit key configured: use a random key kept in the private data folder (created once). Better than an
+    unkeyed chain, which anyone can recompute; an external key (``hmac_key_env``) is still recommended."""
+    import secrets  # noqa: PLC0415
+    kp = data_dir / "audit.key"
+    if not kp.exists():
+        kp.write_bytes(secrets.token_bytes(32))
+        try:
+            os.chmod(kp, 0o600)
+        except OSError:
+            pass
+        logging.getLogger("aips.config").warning("no audit hmac_key configured: created %s (use an external key "
+                                                 "in production)", kp)
+    return kp.read_bytes()
+
+
 def _secret(section: dict[str, Any], key: str, required: bool = False) -> bytes | None:
     env = section.get(f"{key}_env")
     if not env:
@@ -146,7 +162,7 @@ def build(cfg: dict[str, Any]) -> AIPS:
         sources.append(src)
 
     audit_cfg = cfg.get("audit", {})
-    audit = AuditLedger(data_dir / "audit.jsonl", key=_secret(audit_cfg, "hmac_key"))
+    audit = AuditLedger(data_dir / "audit.jsonl", key=_secret(audit_cfg, "hmac_key") or _local_key(data_dir))
 
     backup = None
     if "backup" in cfg:

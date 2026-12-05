@@ -31,6 +31,8 @@ _FS = {"write_file": 1 << 1, "remove_dir": 1 << 4, "remove_file": 1 << 5, "make_
        "make_reg": 1 << 8, "make_sock": 1 << 9, "make_fifo": 1 << 10, "make_block": 1 << 11, "make_sym": 1 << 12,
        "refer": 1 << 13, "truncate": 1 << 14}
 _NET_CONNECT_TCP = 1 << 1
+_READ = (1 << 2) | (1 << 3)                        # read_file, read_dir
+_FILE_ONLY = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 14)   # rights valid on a file (execute, write, read, truncate)
 
 
 class _RulesetAttr(ctypes.Structure):
@@ -69,25 +71,61 @@ def _write_access(abi: int) -> int:
     return acc
 
 
-def landlock_restrict(writable: list[str], deny_network: bool, abi: int) -> None:
-    """Called in the child (pre-exec): writes allowed only beneath ``writable`` (and /dev); optionally no TCP."""
+def read_allowlist(deny: list[str], keep: list[str]) -> list[str]:
+    """Paths that may be read: everything except the ``deny`` folders (the user's home), plus ``keep`` paths that
+    lie inside them (the Python installation). Computed in the parent, before the child starts."""
+    denied = [os.path.realpath(d) for d in deny if d and os.path.isdir(d)]
+    out: list[str] = []
+
+    def inside(p: str, root: str) -> bool:
+        return p == root or p.startswith(root.rstrip("/") + "/")
+
+    def walk(root: str) -> None:
+        try:
+            entries = os.listdir(root)
+        except OSError:
+            return
+        for e in entries:
+            rp = os.path.realpath(os.path.join(root, e))
+            if any(inside(rp, d) for d in denied):
+                continue                                   # the home folder itself, or a link into it
+            if any(inside(d, rp) for d in denied):
+                walk(rp)                                   # a denied folder lies below: allow its siblings only
+            else:
+                out.append(rp)
+
+    walk("/")
+    out += [os.path.realpath(k) for k in keep if k and os.path.exists(k)]
+    return list(dict.fromkeys(out))
+
+
+def landlock_restrict(writable: list[str], deny_network: bool, abi: int,
+                      readable: list[str] | None = None) -> None:
+    """Called in the child (pre-exec): writes allowed only beneath ``writable`` (and /dev); optionally no TCP;
+    with ``readable``, files can be read only beneath those paths (the user's home is left out)."""
     libc = _libc()
     create, add_rule, restrict_self = _NR[platform.machine()]
     access = _write_access(abi)
+    read = _READ if readable is not None else 0
     net = _NET_CONNECT_TCP if deny_network and abi >= 4 else 0
-    attr = _RulesetAttr(access, net)
+    attr = _RulesetAttr(access | read, net)
     size = ctypes.sizeof(_RulesetAttr) if abi >= 4 else 8
     fd = libc.syscall(ctypes.c_long(create), ctypes.byref(attr), ctypes.c_size_t(size), ctypes.c_uint32(0))
     if fd < 0:
         raise OSError(ctypes.get_errno(), "landlock_create_ruleset failed")
     try:
-        for d in [*writable, "/dev"]:
+        rules = [(d, access | read) for d in [*writable, "/dev"]] + [(d, read) for d in (readable or [])]
+        for d, allowed in rules:
             try:
                 pfd = os.open(d, os.O_PATH | os.O_CLOEXEC)
             except OSError:
                 continue
             try:
-                rule = _PathBeneath(access, pfd)
+                if not os.path.isdir(d):
+                    allowed &= _FILE_ONLY
+                if not allowed:
+                    continue
+                rule = _PathBeneath(allowed, pfd)
                 if libc.syscall(ctypes.c_long(add_rule), ctypes.c_int(fd), ctypes.c_int(_RULE_PATH_BENEATH),
                                 ctypes.byref(rule), ctypes.c_uint32(0)) < 0:
                     raise OSError(ctypes.get_errno(), f"landlock_add_rule failed for {d}")
@@ -117,14 +155,27 @@ def _sb(s: str) -> str:
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def seatbelt_profile(writable: list[str], deny_network: bool) -> str:
+def seatbelt_profile(writable: list[str], deny_network: bool, deny_read: list[str] | None = None,
+                     keep_read: list[str] | None = None) -> str:
     allows = " ".join(f"(subpath {_sb(os.path.realpath(d))})" for d in writable)
     lines = ["(version 1)", "(allow default)", "(deny file-write*)",
              f"(allow file-write* {allows} (literal \"/dev/null\") (literal \"/dev/zero\") "
              "(regex #\"^/dev/fd/\") (regex #\"^/dev/tty\") (literal \"/dev/dtracehelper\"))"]
+    denied = [d for d in (deny_read or []) if d and os.path.isdir(d)]
+    if denied:
+        # file contents in the user's home can't be read (later rules win, so the jail and Python stay readable)
+        lines.append("(deny file-read-data " + " ".join(f"(subpath {_sb(os.path.realpath(d))})" for d in denied) + ")")
+        keep = [*writable, *(k for k in (keep_read or []) if k and os.path.exists(k))]
+        lines.append("(allow file-read-data " + " ".join(f"(subpath {_sb(os.path.realpath(k))})" for k in keep) + ")")
     if deny_network:
         lines += ["(deny network-outbound (remote ip))", "(allow network-outbound (remote ip \"localhost:*\"))"]
     return "".join(lines)
+
+
+def python_paths() -> list[str]:
+    """Where the running Python lives: it must stay readable even if it is installed in the home folder."""
+    return list(dict.fromkeys(p for p in (sys.prefix, sys.base_prefix, sys.exec_prefix,
+                                          os.path.dirname(os.path.realpath(sys.executable))) if p))
 
 
 def describe(writable: list[Path], deny_network: bool) -> tuple[str, list[str]]:
@@ -132,7 +183,8 @@ def describe(writable: list[Path], deny_network: bool) -> tuple[str, list[str]]:
     if sys.platform.startswith("linux"):
         abi = landlock_abi()
         if abi:
-            notes = [f"landlock (kernel, ABI {abi}): writes only inside the jail, for every program"]
+            notes = [f"landlock (kernel, ABI {abi}): writes only inside the jail, for every program",
+                     "landlock: files in the user's home folder can't be read"]
             if deny_network:
                 notes.append("landlock: outgoing TCP refused" if abi >= 4 else
                              "landlock: network not restricted (kernel ABI < 4)")
@@ -140,7 +192,8 @@ def describe(writable: list[Path], deny_network: bool) -> tuple[str, list[str]]:
         return "none", ["kernel confinement unavailable (Landlock not enabled in this kernel)"]
     if sys.platform == "darwin":
         if seatbelt_available():
-            notes = ["sandbox-exec (kernel Seatbelt): writes only inside the jail, for every program"]
+            notes = ["sandbox-exec (kernel Seatbelt): writes only inside the jail, for every program",
+                     "sandbox-exec: file contents in the user's home folder can't be read"]
             if deny_network:
                 notes.append("sandbox-exec: outgoing network refused (loopback allowed)")
             return "seatbelt", notes

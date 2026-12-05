@@ -4,6 +4,11 @@ Every decision, action, approval, freeze and appeal is appended as a record
 whose hash covers the previous record's hash (a hash chain). With an HMAC key
 configured, an attacker who can write the file still cannot forge a valid
 chain without the key. ``verify`` reports the first broken record.
+
+A chain alone can't show that records were cut off the *end*. So every append also updates a small head file
+(``audit.jsonl.head``: the last sequence number and hash, HMAC-signed). ``verify`` then also catches a log that was
+truncated or emptied. For protection against an attacker who also holds the key or an old copy of the head,
+ship records or heads off the machine (SIEM, WORM storage, the AIPS web hub).
 """
 
 from __future__ import annotations
@@ -40,7 +45,7 @@ class AuditRecord:
 
 class AuditLedger:
     def __init__(self, path: str | os.PathLike | None = None, key: bytes | None = None,
-                 clock: Clock | None = None):
+                 clock: Clock | None = None, anchor: bool = True):
         self.path = Path(path) if path else None
         self.key = key
         self.clock = clock or SystemClock()
@@ -48,8 +53,14 @@ class AuditLedger:
         self._records: list[AuditRecord] = []
         self.load_errors: list[str] = []
         self.recovered_torn = False
+        self.anchor_created = False
         if self.path and self.path.exists():
             self._records = list(self._load())
+        if anchor and self._records and self.head_path is not None and not self.head_path.exists():
+            # a log from before head anchors existed (or one whose anchor was deleted): anchor it now, and say so
+            self.anchor_created = True
+            self.append("audit", "audit.anchor_created",
+                         {"records": len(self._records), "note": "no head anchor was found at start-up"})
 
     # -- hashing -------------------------------------------------------------
     def _digest(self, body: dict[str, Any]) -> str:
@@ -89,6 +100,45 @@ class AuditLedger:
             fh.write(json.dumps(rec.__dict__, sort_keys=True, default=str) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
+        self._write_head(rec.seq, rec.hash)
+
+    # -- head anchor ---------------------------------------------------------
+    @property
+    def head_path(self) -> Path | None:
+        return self.path.with_name(self.path.name + ".head") if self.path else None
+
+    def _head_mac(self, seq: int, digest: str) -> str:
+        raw = f"{seq}:{digest}".encode()
+        if self.key:
+            return hmac.new(self.key, raw, hashlib.sha256).hexdigest()
+        return hashlib.sha256(raw).hexdigest()
+
+    def _write_head(self, seq: int, digest: str) -> None:
+        hp = self.head_path
+        if hp is None:
+            return
+        tmp = hp.with_name(hp.name + ".tmp")
+        tmp.write_text(json.dumps({"seq": seq, "hash": digest, "mac": self._head_mac(seq, digest)}), encoding="utf-8")
+        os.replace(tmp, hp)
+
+    def _check_head(self, recs: list[AuditRecord]) -> tuple[bool, int | None, str] | None:
+        hp = self.head_path
+        if hp is None:
+            return None
+        if not hp.exists():
+            return (False, None, "head anchor missing: the log may have been cut short") if recs else None
+        try:
+            head = json.loads(hp.read_text(encoding="utf-8"))
+            seq, digest, mac = int(head["seq"]), str(head["hash"]), str(head["mac"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return False, None, "head anchor unreadable"
+        if not hmac.compare_digest(self._head_mac(seq, digest), mac):
+            return False, seq, "head anchor forged or altered"
+        if seq > len(recs):
+            return False, len(recs) + 1, f"log truncated: the head says {seq} records, the file has {len(recs)}"
+        if seq >= 1 and recs[seq - 1].hash != digest:
+            return False, seq, "head anchor does not match the record it points to"
+        return None
 
     # -- API -----------------------------------------------------------------
     def append(self, actor: str, event: str, payload: Any = None) -> AuditRecord:
@@ -127,8 +177,12 @@ class AuditLedger:
             if not hmac.compare_digest(self._digest(rec.body()), rec.hash):
                 return False, rec.seq, "record hash mismatch (modified)"
             prev = rec.hash
-        return True, None, f"{len(recs)} records verified"
+        bad = self._check_head(recs)
+        if bad:
+            return bad
+        note = "" if self.key else " (no HMAC key: shows accidental damage only, not deliberate tampering)"
+        return True, None, f"{len(recs)} records verified{note}"
 
     @classmethod
     def verify_file(cls, path: str | os.PathLike, key: bytes | None = None) -> tuple[bool, int | None, str]:
-        return cls(path, key=key).verify()
+        return cls(path, key=key, anchor=False).verify()          # read-only: checking never changes the evidence
