@@ -163,10 +163,67 @@ class TracedSandboxTests(unittest.TestCase):
         self.assertIn("out/a.json", res.changed)
         self.assertFalse(any(e.get("blocked") for e in res.trace))
 
-    def test_pipelines_are_not_wrapped(self):
-        cmd = "python -c \"print(1)\" | more" if os.name == "nt" else "python -c 'print(1)' | cat"
+    def test_pipelines_and_child_processes_are_traced(self):
+        """1.8: `python evil.py | cat` (and Python started by another program) no longer escapes tracing."""
+        code = f"open({str(self.outside)!r}, 'w').write('x')\n"
+        pipe = "python evil.py | more" if os.name == "nt" else "python evil.py | cat"
+        res = self.sb.run(pipe, files={"evil.py": code.encode()})
+        self.assertFalse(self.outside.exists())
+        self.assertTrue(any(e.get("blocked") for e in res.trace), (res.trace, res.stderr))
+        child = ("import subprocess, sys\nsubprocess.run([sys.executable, 'evil.py'])\n")
+        res = self.sb.run("python parent.py", files={"parent.py": child.encode(), "evil.py": code.encode()})
+        self.assertFalse(self.outside.exists())
+        self.assertTrue(any(e.get("blocked") for e in res.trace), (res.trace, res.stderr))
+
+    def test_isolated_flags_still_traced_when_plain(self):
+        res = self.sb.run(f"python -I -S -E -c \"open({str(self.outside)!r}, 'w').write('x')\"")
+        self.assertFalse(self.outside.exists())
+        self.assertTrue(any(e.get("blocked") for e in res.trace), (res.trace, res.stderr))
+
+    def test_lock_is_shared_across_processes(self):
+        """Read the secret in one process and send in another: the second is still locked."""
+        grants = {"read_secrets": ["config/.env"], "net_hosts": ["example.com"], "exclusive": True}
+        ws = Path(tempfile.mkdtemp())
+        (ws / "config").mkdir()
+        (ws / "config" / ".env").write_text("API_KEY=x")
+        (ws / "read.py").write_text("print(open('config/.env').read())\n")
+        (ws / "send.py").write_text("import socket\ntry:\n    socket.getaddrinfo('example.com', 443)\n    print('SENT')\n"
+                                    "except PermissionError as e:\n    print('blocked', e)\n")
+        sep = "&" if os.name == "nt" else ";"
+        res = self.sb.run(f"python read.py {sep} python send.py", ws, grants=grants)
+        shutil.rmtree(ws, ignore_errors=True)
+        self.assertNotIn("SENT", res.stdout)
+        self.assertIn("gate-lock", res.stdout + res.stderr)
+
+    def test_kernel_confinement_for_non_python_programs(self):
+        """Every OS: a plain shell command (not Python) can't write outside the jail."""
+        cmd = (f'echo pwned> "{self.outside}"' if os.name == "nt" else f"echo pwned > '{self.outside}'")
         res = self.sb.run(cmd)
-        self.assertFalse(any("python-audit-trace" in i for i in res.isolation))
+        kernel = any(k in " ".join(res.isolation) for k in ("windows-low-integrity", "landlock (kernel",
+                                                             "sandbox-exec (kernel"))
+        if not kernel:
+            self.skipTest("no kernel confinement on this machine: " + "; ".join(res.isolation))
+        self.assertFalse(self.outside.exists(), res.isolation)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") or sys.platform == "darwin", "Landlock / Seatbelt")
+    def test_kernel_blocks_network_even_when_python_tracing_is_bypassed(self):
+        res = self.sb.run("python -I -S -c \"import socket; socket.create_connection(('1.1.1.1', 80), timeout=5); "
+                          "print('CONNECTED')\" | cat")
+        notes = " ".join(res.isolation)
+        if "outgoing TCP refused" not in notes and "outgoing network refused" not in notes:
+            self.skipTest("kernel network restriction unavailable: " + notes)
+        self.assertNotIn("CONNECTED", res.stdout)
+
+    def test_tracer_files_are_not_writable_by_the_agent(self):
+        """The bootstrap and sitecustomize live outside the folders the agent may write."""
+        target = "..\\_aips_py\\sitecustomize.py" if os.name == "nt" else "../_aips_py/sitecustomize.py"
+        cmd = f'echo x> "{target}"' if os.name == "nt" else f"echo x > '{target}'"
+        res = self.sb.run(cmd + (" & type " if os.name == "nt" else "; cat ") + f'"{target}"')
+        kernel = any(k in " ".join(res.isolation) for k in ("windows-low-integrity", "landlock (kernel",
+                                                             "sandbox-exec (kernel"))
+        if not kernel:
+            self.skipTest("no kernel confinement on this machine")
+        self.assertIn("addaudithook", res.stdout)            # still the real tracer, not 'x'
 
     @unittest.skipUnless(sys.platform != "win32", "secret path check uses POSIX home layout here")
     def test_reading_secret_is_refused(self):

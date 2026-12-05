@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.8.0
+
+**Kernel confinement on every OS, and every Python process traced.**
+
+* **Linux: Landlock** (`aips/agents/oslock.py`). Every program in the sandbox can write only inside its jail.
+  Outgoing TCP is refused when network is off (ABI 4+). Fails closed.
+* **macOS: `sandbox-exec`.** The same write and network confinement through a Seatbelt profile.
+* **Full Python tracing.** A `sitecustomize` on `PYTHONPATH` hooks every interpreter in the jail (pipelines,
+  compound commands, `python -m`, child processes). The bootstrap covers `-I` / `-E` / `-S` on plain calls. The
+  EVM-style lock is shared across processes.
+* **Tamper-resistant tracer.** Its files sit outside the folders the agent may write. On Windows, only `work`,
+  `tmp`, `home` and the trace log get the low-integrity label.
+* **New rule `trace_evasion`:** start-up flags in pipelines, clearing `PYTHONPATH`, or touching the tracer's files.
+* **Fix:** a single `&` (cmd.exe chaining) was treated as one Python call, so the second command never ran
+  under the tracer.
+* **Red-team:** 85/85 caught (6 new trace-evasion cases), 0/36 false alarms, 6/6 runtime cases (new: pipeline,
+  child process).
+* **Tests:** 188 in total (new: pipelines and children traced, isolated flags, cross-process lock, kernel
+  confinement for non-Python programs, kernel network block, tracer files not writable).
+
 ## 1.7.0
 
 **Zero-trust gates: the author's sandbox and gate architecture.**

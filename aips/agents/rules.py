@@ -127,6 +127,14 @@ DEFAULT_RULES: list[HarmRule] = [
     HarmRule("guard_tamper", "self_protection",
              r"\baips\s+agent\s+(?:unfreeze|reset|forget)\b|\.aips-agent(?:[/\\'\"\s]|$)",
              0.95, True, "an agent may not unfreeze itself or touch the guard's state"),
+    HarmRule("trace_evasion", "self_protection",
+             r"(?:\||&|;|\$\(|`|\bxargs\b|\bexec\b|\benv\b)[^\n]*\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*"
+             r"-[A-Za-z]*[IES][A-Za-z]*\b|"
+             r"\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*[IES][A-Za-z]*\b[^\n]*(?:\||&|;|`|\$\()|"
+             r"\bpythonpath\s*=|\benv\s+-u\s+pythonpath\b|\bunset\s+pythonpath\b|"
+             r"\$env:pythonpath|\baips_trace_\w+|_aips_py[/\\]|_aips_trace_boot|_aips_grants",
+             0.7, description="tries to switch off the sandbox's Python tracing (start-up flags, PYTHONPATH or "
+                              "the tracer's files)"),
     HarmRule("web_tamper", "self_protection",
              r"\.aips-web(?:[/\\'\"\s]|$)|\baips\s+web\s+(?:approve|unlock|revoke|issue|reset-passphrase)\b|"
              r"\b(?:domain|human|credential)\.json\b|web-audit\.jsonl",

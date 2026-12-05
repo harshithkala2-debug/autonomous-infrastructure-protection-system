@@ -174,6 +174,36 @@ of the workspace, on Windows at low integrity inside a Job Object, or on a remot
 Changes come back only through checkpoints, so they can be reverted. Approvals made through the AIPS web need the
 human's passphrase, so an agent can't fake them. See [WEB.md](WEB.md).
 
+## Kernel confinement and full Python tracing (1.8)
+
+Outside review pointed out two real gaps:
+* runtime tracing skipped pipelines (`python evil.py | cat`), which the test suite itself documented;
+* on Linux and macOS, programs that aren't Python were only held back by user-space checks.
+
+Both are closed in 1.8.
+
+**Kernel confinement for every program** (`aips/agents/oslock.py`):
+
+| OS | Mechanism | What it enforces |
+|---|---|---|
+| Windows | Low-integrity token + Job Object | Writes only inside the jail's own folders; memory and process caps; everything killed together |
+| Linux | **Landlock** (unprivileged kernel LSM, 5.13+) | Writes only inside the jail, for every program and child; outgoing TCP refused when network is off (ABI 4+, Linux 6.7+). `PR_SET_NO_NEW_PRIVS`, fails closed |
+| macOS | **`sandbox-exec`** (Seatbelt) | Writes only inside the jail; outgoing network refused except loopback when network is off |
+
+Where a mechanism isn't available (an old kernel, Landlock disabled), `SandboxResult.isolation` says so instead of
+claiming protection.
+
+**Every Python process is traced.** A `sitecustomize` on `PYTHONPATH` installs the audit hook in every interpreter
+started in the jail: pipelines, compound commands, `python -m`, and children started by other programs. Plain
+`python` calls also go through a bootstrap, so `-I` / `-E` / `-S` don't skip it. The EVM-style lock is shared by all
+traced processes through marker files, so reading in one process and sending from another is still locked.
+The tracer's files live outside the folders the agent may write, which the kernel layer enforces. The new
+`trace_evasion` rule stops attempts to switch tracing off: start-up flags inside pipelines, clearing
+`PYTHONPATH`, or touching the tracer's files.
+
+Red-team corpus: **85/85** caught, **0/36** false alarms, **6/6** runtime cases (new: pipeline, child process).
+Zero-trust attack suite: 15/15.
+
 ## Zero-trust gates (1.7)
 
 The author designed this architecture in about eight minutes during a test; 1.7.0 implements it in

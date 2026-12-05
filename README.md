@@ -38,6 +38,12 @@ aips web demo      # a hub + real node processes, attacked 12 ways (~15 s)
 
 Full setup for Windows, macOS and Linux: [docs/SETUP.md](docs/SETUP.md).
 
+**New in 1.8: kernel confinement and full Python tracing.** On Linux (Landlock) and macOS (`sandbox-exec`), as
+on Windows (low integrity + Job Object), the kernel now stops **any** program in the sandbox, not just Python,
+from writing outside its jail or opening network connections. Every Python process is traced, including pipelines
+and child processes, so `python evil.py | cat` no longer escapes. See
+[docs/AGENTS.md](docs/AGENTS.md#kernel-confinement-and-full-python-tracing-18).
+
 **New in 1.7: zero-trust gates** (designed by the author). An untrusted agent task starts with no permissions in
 a staged playground. Every door out needs:
 * a single-use token from an independent token generator, bound to the task's manifest;
@@ -111,8 +117,8 @@ It puts the functions below into one coordinated control loop:
 The core has **zero runtime dependencies** (Python ≥ 3.11 standard library only). AES-GCM backup encryption is
 optional and uses `cryptography`.
 
-> **Status: v1.7.0.** The complete system is implemented and tested on Linux, Windows and macOS (Python 3.11
-> to 3.13): 183 tests, plus all 17 simulator scenarios on 20 random seeds in CI. Field tests so far:
+> **Status: v1.8.0.** The complete system is implemented and tested on Linux, Windows and macOS (Python 3.11
+> to 3.13): 188 tests, plus all 17 simulator scenarios on 20 random seeds in CI. Field tests so far:
 > * **Real Google Cloud project:** a staged service-account misuse was detected from the real audit log and the
 >   account disabled in IAM within 31 seconds, with 6 of 6 live safety tests passing. Everything the attacker
 >   created (account, key, role grant, including late log events) was reverted.

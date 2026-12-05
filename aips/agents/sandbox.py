@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import pytrace
+from . import oslock, pytrace
 from .scripts import _SECRET_PATH
 from .guard import AgentGuard, ToolCall, Verdict
 
@@ -269,9 +269,12 @@ class _Win:
         iso: list[str] = []
         token = None
         if limits.low_integrity:
-            # label the whole jail (work, tmp, home, trace log), not only the work folder
-            subprocess.run(["icacls", str(cwd.parent), "/setintegritylevel", "(OI)(CI)low", "/T", "/Q"],
-                           capture_output=True, check=False)
+            # only the agent's own folders become writable at low integrity; the jail root (tracer bootstrap,
+            # sitecustomize, grants) stays out of reach, so a program can't switch the tracing off
+            for d in ("work", "tmp", "home", "_trace"):
+                if (cwd.parent / d).exists():
+                    subprocess.run(["icacls", str(cwd.parent / d), "/setintegritylevel", "(OI)(CI)low", "/T", "/Q"],
+                                   capture_output=True, check=False)
             token = self.low_token()
             iso.append("windows-low-integrity")
         job = self.job(limits)
@@ -381,12 +384,17 @@ class LocalSandbox:
                 env["NO_PROXY"] = env["no_proxy"] = ",".join(grants["net_hosts"])
             iso.append("zero-trust doors (token + guard quorum; secret files not copied unless granted; "
                        "inbound/outbound lock)")
-        traced = (pytrace.wrap(command, work, [jail / "tmp", jail / "home"], lim.network, boot_grants)
-                  if lim.trace_python else None)
-        if traced:
-            command = traced[0]
-            iso.append("python-audit-trace (files outside the jail, secrets, network and processes are checked "
-                       "at runtime)")
+        traced = False
+        if lim.trace_python:
+            env.update(pytrace.prepare(jail, work, boot_grants, lim.network))
+            wrapped = pytrace.wrap(command, jail)
+            if wrapped:
+                command = wrapped
+            traced = True
+            iso.append("python-audit-trace (every Python process in the jail, including pipelines and child "
+                       "processes: files outside the jail, secrets, network and processes checked at runtime)")
+        else:
+            (jail / pytrace.TRACE_DIR).mkdir(exist_ok=True)
         out_p, err_p = jail / "stdout.txt", jail / "stderr.txt"
         code: int | None
         timed_out, error = False, ""
@@ -425,7 +433,7 @@ class LocalSandbox:
         res = SandboxResult(job_id, code, read(out_p), read(err_p), timed_out, round(time.monotonic() - t0, 3), iso,
                             dict(sorted(changed.items())), "local", "", error)
         if traced:
-            res.trace = pytrace.read_log(traced[1])
+            res.trace = pytrace.read_log(pytrace.log_path(jail))
         return res
 
     def workdir(self, job_id: str) -> Path:
@@ -451,7 +459,16 @@ def _posix_run(command: str, work: Path, env: dict[str, str], lim: SandboxLimits
         iso = [f"rlimits(address space {lim.memory_mb} MB, {lim.max_processes} processes, file size 256 MB)",
                "own-session (killed as a group)"]
 
+    jail = work.parent
+    writable = [str(p) for p in (work, jail / "tmp", jail / "home", jail / "_trace") if p.exists()]
+    kind, notes = oslock.describe([Path(w) for w in writable], not lim.network)
+    iso += notes
+    abi = oslock.landlock_abi() if kind == "landlock" else 0
+
     def limit() -> None:
+        if abi:
+            # kernel-level: every program started here may write only inside the jail (fails closed)
+            oslock.landlock_restrict(writable, not lim.network, abi)
         mem = lim.memory_mb * 1024 * 1024
         for res, val in ((resource.RLIMIT_AS, mem), (resource.RLIMIT_FSIZE, 256 * 1024 * 1024),
                          (resource.RLIMIT_CPU, int(lim.timeout_s) + 5)):
@@ -466,6 +483,8 @@ def _posix_run(command: str, work: Path, env: dict[str, str], lim: SandboxLimits
                 pass
 
     argv = ["/bin/sh", "-c", command]
+    if kind == "seatbelt":
+        argv = ["sandbox-exec", "-p", oslock.seatbelt_profile(writable, not lim.network)] + argv
     if not lim.network and shutil.which("unshare"):
         probe = subprocess.run(["unshare", "-rn", "true"], capture_output=True, check=False)
         if probe.returncode == 0:

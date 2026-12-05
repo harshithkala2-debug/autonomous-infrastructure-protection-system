@@ -179,7 +179,7 @@ Evidence: [`field-tests/web-live-2026-11-24.json`](field-tests/web-live-2026-11-
   set-up that this test didn't exercise.
 * **Star topology.** The hub is a single point of failure and the most valuable target. Run it on a hardened
   machine, back up `domain.json` offline, and keep agents off it. Hub high availability isn't built yet.
-* **Linux/macOS sandbox** has no filesystem confinement outside the jail. Only Windows low integrity provides
+* **Linux/macOS sandbox** (before 1.8) had no filesystem confinement outside the jail. Since 1.8, Landlock (Linux) and `sandbox-exec` (macOS) provide it; on older kernels only Windows low integrity provides
   that. Run sandbox nodes as a separate user, in a container or on a disposable VM. Network blocking is real only
   with `unshare -rn`; elsewhere the dead proxy stops well-behaved HTTP clients, not raw sockets. **macOS does
   not enforce the memory cap** (it accepts the limit but ignores it), so the sandbox doesn't claim one there.

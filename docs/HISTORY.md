@@ -74,6 +74,12 @@ before any code existed. It sets out the architecture that every later version b
 |---|---|
 | Designed, in about eight minutes during a test, a zero-trust sandbox and gate architecture: a zero-permission playground; quorum guard bots on every door; an independent token generator that guards verify with ("did you make this?"); an EVM-style lock so that inbound and outbound doors can't be open together; a mediator with a two-phase commit; and trust scoring of each agent's honesty. Directed that it be built, attacked, fixed and re-tested to product level. | Implemented the design as **1.7.0** (`zerotrust.py`, runtime lock in `pytrace.py`, secret-free playground in `sandbox.py`). Wrote a 15-scenario attack suite against it. The first run found 4 defects, all fixed, and it then passed 15/15 on repeated runs. Added 12 tests and updated the docs. |
 
+## 5 December: kernel confinement and full tracing (1.8.0)
+
+| Author | Claude |
+|---|---|
+| Brought in outside criticism (the pipeline gap, user-space-only enforcement on Linux/macOS, synthetic tests) and directed that the real gaps be fixed, tested and released before replying. | Implemented kernel confinement on Linux (Landlock) and macOS (`sandbox-exec`), traced every Python process (pipelines and children) with a cross-process lock, protected the tracer's own files, and added the `trace_evasion` rule. Testing found a cmd.exe chaining bug, which was fixed. |
+
 ---
 
 ## Summary
