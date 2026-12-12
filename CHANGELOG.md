@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+**Simple to start: one-line installers and four plain commands.**
+
+* **Installers** `install.ps1` (Windows) and `install.sh` (macOS/Linux): find Python 3.11+, install AIPS into its
+  own folder (`~/.aips`) with no git or virtual environment to manage, put `aips` on the PATH and run
+  `aips start`.
+* **`aips start`** asks first, backs up Claude Code's settings, adds the AIPS hooks with the right Python, then
+  checks that blocking really works (`rm -rf ~` and a key leak blocked, `git status` allowed). Safe to run again.
+  A broken settings file is left alone.
+* **`aips status`** says in plain words whether AIPS is on (or installed but broken), what it has blocked, and
+  which agents are frozen. **`aips unfreeze`** lets a frozen agent continue (asks first). **`aips stop`** removes
+  only the AIPS hooks and keeps a backup.
+* The hook now accepts JSON with a byte-order mark, and its freeze message points to `aips unfreeze`.
+* CI runs the real installers on Linux, macOS and Windows: install, start, block a harmful Claude Code call,
+  stop.
+
 ## 1.8.1
 
 **Disaster scenario tests, and a fix for deletes hidden in code.**

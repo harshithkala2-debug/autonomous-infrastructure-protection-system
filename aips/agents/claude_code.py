@@ -66,7 +66,8 @@ def handle(event: dict[str, Any], guard: AgentGuard, scope: str = "session") -> 
                         str(event.get("session_id") or "") or None, event.get("cwd"), call_id=call_id)
         d = guard.check(call)
         if d.verdict == Verdict.BLOCK:
-            msg = d.summary() + (f". The agent is now FROZEN; a human must run `aips agent unfreeze --agent {agent}`."
+            msg = d.summary() + (f". The agent is now FROZEN; a human must run `aips unfreeze` "
+                                 f"(or `aips agent unfreeze --agent {agent}`)."
                                  if d.frozen_now else "")
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                            "permissionDecisionReason": msg}}
@@ -86,7 +87,7 @@ def handle(event: dict[str, Any], guard: AgentGuard, scope: str = "session") -> 
 
 def main(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout, state_dir: str | None = None,
          scope: str = "session") -> int:
-    raw = stdin.read()
+    raw = stdin.read().lstrip("\ufeff")          # some shells put a byte-order mark in front of piped JSON
     event: dict[str, Any] = {}
     try:
         event = json.loads(raw or "{}")

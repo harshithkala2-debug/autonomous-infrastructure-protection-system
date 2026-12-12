@@ -370,6 +370,21 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="aips", description="Autonomous Infrastructure Protection System")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    from . import easy
+    st = sub.add_parser("start", help="protect Claude Code: set up AIPS and check it works (start here)")
+    st.add_argument("--yes", "-y", action="store_true", help="don't ask questions")
+    st.set_defaults(fn=lambda a: easy.start(yes=a.yes))
+    sub.add_parser("status", help="is AIPS on, what has it stopped, is an agent frozen").set_defaults(
+        fn=lambda a: easy.status())
+    uf = sub.add_parser("unfreeze", help="let a frozen agent continue")
+    uf.add_argument("--agent", help="which agent (shown by `aips status`)")
+    uf.add_argument("--all", dest="everyone", action="store_true", help="unfreeze every frozen agent")
+    uf.add_argument("--yes", "-y", action="store_true", help="don't ask")
+    uf.set_defaults(fn=lambda a: easy.unfreeze(a.agent, a.everyone, a.yes))
+    sp = sub.add_parser("stop", help="turn AIPS off for Claude Code")
+    sp.add_argument("--yes", "-y", action="store_true", help="don't ask")
+    sp.set_defaults(fn=lambda a: easy.stop(yes=a.yes))
+
     d = sub.add_parser("demo", help="run simulated end-to-end scenarios")
     d.add_argument("--scenario", default="all")
     d.add_argument("--seed", type=int, default=7)
