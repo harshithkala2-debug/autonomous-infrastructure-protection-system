@@ -87,6 +87,12 @@ before any code existed. It sets out the architecture that every later version b
 |---|---|
 | Brought in three disaster scenarios AIPS must stop (wiping production and backups, a poisoned email draining keys and money, a supply-chain worm) and directed that they be tested against the real system, the gap found be fixed, and everything be published. | Turned the scenarios into 15 end-to-end tests (`tests/test_scenarios.py`). The first run found that a delete hidden inside inline Python ran without a checkpoint. Fixed it in the script analysis and the guard, re-ran the full suite and the red-team benchmark, and wrote the report. |
 
+## 12 December: license change to AGPL-3.0
+
+| Author | Claude |
+|---|---|
+| Decided to relicense AIPS from MIT to the GNU Affero General Public License v3.0, so that changed versions, including ones run as a service, stay open. | Replaced the license text with the official AGPL-3.0 from gnu.org and updated the package metadata, README, contributing guide and changelog. |
+
 ---
 
 ## Summary

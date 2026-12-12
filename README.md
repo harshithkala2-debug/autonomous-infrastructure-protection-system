@@ -3,7 +3,7 @@
 [![CI](https://github.com/harshithkala2-debug/autonomous-infrastructure-protection-system/actions/workflows/ci.yml/badge.svg)](https://github.com/harshithkala2-debug/autonomous-infrastructure-protection-system/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)
 ![Dependencies](https://img.shields.io/badge/runtime%20dependencies-0-brightgreen)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
 AIPS is a hierarchical, multi-agent system that **detects, evaluates, decides, repairs, contains and recovers**
 problems in an organisation's technology infrastructure: servers, cloud identities, and the **AI agents** that
@@ -421,4 +421,10 @@ privately: [SECURITY.md](SECURITY.md).
 
 ## License
 
-[MIT](LICENSE) © 2026 harshithkala2-debug.
+[GNU AGPL-3.0](LICENSE) © 2026 harshithkala2-debug.
+
+You can use, study, change and share AIPS freely. If you distribute a changed version, or run a changed version
+as a service that other people use over a network, you must publish your changes under the same license.
+
+Releases up to and including 1.8.1 were published under the MIT License, and copies obtained under those terms
+keep them. Everything after that is AGPL-3.0.
