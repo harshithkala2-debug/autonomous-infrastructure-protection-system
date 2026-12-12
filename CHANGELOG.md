@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.8.1
+
+**Disaster scenario tests, and a fix for deletes hidden in code.**
+
+* **New `tests/test_scenarios.py`** (15 tests) plays three real-world disasters end to end against the real AIPS
+  parts: cloud extinction (wipe production and every backup), wallet drain (poisoned email, stolen keys, GPU
+  miners, a payment) and a supply-chain worm (poisoned issue, backdoored shared library, `git push`). Full
+  report: [docs/SCENARIO_REPORT.md](docs/SCENARIO_REPORT.md).
+* **Fix: a delete hidden inside inline code ran unsaved.** `"C:\...\python.exe" -c "os.system('rm -rf ./data')"`
+  and `python -c "shutil.rmtree('data')"` were flagged but ran with no checkpoint, so a revert couldn't bring the
+  files back. Now:
+  * script analysis recognises interpreters called by a full or quoted path (`python.exe`, `node.exe`,
+    `powershell.exe`), so the hidden `rm -rf` is blocked;
+  * a folder a script deletes by a literal name is checkpointed first, like a plain `rm -rf <folder>`;
+  * a destructive call whose targets can't be worked out (a computed path, an unknown `$VARIABLE`) waits for a
+    human.
+* Red-team benchmark unchanged: 85/85 caught, 0/36 false alarms.
+
 ## 1.8.0
 
 **Kernel confinement on every OS, and every Python process traced.**

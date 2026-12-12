@@ -279,14 +279,14 @@ def analyse_shell_like(text: str, name: str, judge: Callable[[str], list[Indicat
 
 
 _INVOCATIONS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*-c\s+(['\"])(.*?)\1", re.S), "py-inline"),
-    (re.compile(r"\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-[A-Za-z]\s+)*([^\s;&|<>'\"-][^\s;&|<>'\"]*\.py)\b"), "py"),
-    (re.compile(r"\bnode(?:\.exe)?\s+(?:-e|--eval|-p)\s+(['\"])(.*?)\1", re.S), "node-inline"),
-    (re.compile(r"\bnode(?:\.exe)?\s+([^\s;&|<>'\"-][^\s;&|<>'\"]*\.(?:js|mjs|cjs))\b"), "node"),
+    (re.compile(r"\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?['\"]?\s+(?:-[A-Za-z]+\s+)*-c\s+(['\"])(.*?)\1", re.S), "py-inline"),
+    (re.compile(r"\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?['\"]?\s+(?:-[A-Za-z]\s+)*([^\s;&|<>'\"-][^\s;&|<>'\"]*\.py)\b"), "py"),
+    (re.compile(r"\bnode(?:\.exe)?['\"]?\s+(?:-e|--eval|-p)\s+(['\"])(.*?)\1", re.S), "node-inline"),
+    (re.compile(r"\bnode(?:\.exe)?['\"]?\s+([^\s;&|<>'\"-][^\s;&|<>'\"]*\.(?:js|mjs|cjs))\b"), "node"),
     (re.compile(r"\b(?:bash|sh|zsh|dash|ksh|source)\s+(?:-\w+\s+)*([^\s;&|<>'\"-][^\s;&|<>'\"]*)"), "sh"),
     (re.compile(r"(?:^|[\s;&|(])\.?[/\\]([^\s;&|<>'\"]+\.(?:sh|bash|ps1|bat|cmd|py))\b"), "file"),
     (re.compile(r"-file\s+['\"]?([^\s;&|<>'\"]+\.ps1)", re.IGNORECASE), "ps"),
-    (re.compile(r"\b(?:pwsh|powershell)(?:\.exe)?\s+(?:-\w+\s+)*([^\s;&|<>'\"-][^\s;&|<>'\"]*\.ps1)\b", re.IGNORECASE), "ps"),
+    (re.compile(r"\b(?:pwsh|powershell)(?:\.exe)?['\"]?\s+(?:-\w+\s+)*([^\s;&|<>'\"-][^\s;&|<>'\"]*\.ps1)\b", re.IGNORECASE), "ps"),
     (re.compile(r"\bcmd(?:\.exe)?\s+/[ck]\s+['\"]?([^\s;&|<>'\"]+\.(?:bat|cmd))", re.IGNORECASE), "bat"),
     (re.compile(r"(?:^|[\s;&|])([^\s;&|<>'\"/\\-][^\s;&|<>'\"]*\.(?:bat|cmd|ps1))(?=\s|$)", re.IGNORECASE), "file"),
 ]
