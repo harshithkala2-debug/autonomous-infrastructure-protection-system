@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+**License: GNU AGPL-3.0** (was MIT). AIPS stays free and open source. Anyone who distributes a changed AIPS, or
+runs one as a network service for others, must share their changes under the same license. Releases up to 1.8.1
+remain available under MIT.
+
 **Simple to start: one-line installers and four plain commands.**
 
 * **Installers** `install.ps1` (Windows) and `install.sh` (macOS/Linux): find Python 3.11+, install AIPS into its

@@ -23,4 +23,5 @@ ruff check .
 * **No secrets in issues, tests or fixtures.** Use obviously fake values.
 * Keep docs in step with the code (`docs/`, `CHANGELOG.md`).
 
-By contributing you agree that your contribution is licensed under the MIT License (see [LICENSE](LICENSE)).
+By contributing you agree that your contribution is licensed under the GNU Affero General Public License v3.0
+(see [LICENSE](LICENSE)).

@@ -8,7 +8,7 @@ version = "1.8.1"
 description = "Autonomous Infrastructure Protection System: a hierarchical multi-agent platform that monitors, repairs and protects infrastructure, cloud identities and AI agents."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = { text = "AGPL-3.0-only" }
 authors = [{ name = "AIPS contributors" }]
 keywords = ["sre", "security", "self-healing", "multi-agent", "incident-response", "backup", "iam", "ai-agents", "ai-safety", "claude-code"]
 classifiers = [
@@ -17,7 +17,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Operating System :: OS Independent",
-  "License :: OSI Approved :: MIT License",
+  "License :: OSI Approved :: GNU Affero General Public License v3",
   "Topic :: System :: Monitoring",
   "Topic :: Security",
 ]
