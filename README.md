@@ -22,18 +22,42 @@ a key and from `rm -rf .`, then frozen, and its changes are reverted.*
 * [Red-team benchmark](docs/media/videos/aips-redteam-benchmark.mp4) (15 s): 79/79 evasions caught, 0/33 false
   alarms, 4/4 runtime cases.
 
-### Try it in 2 minutes
+### Get started (2 minutes)
 
-Needs Python 3.11 or newer. No other dependencies, no accounts, and nothing on your machine is changed.
+You need Python 3.11 or newer ([python.org](https://www.python.org/downloads/)). Then paste **one** line:
+
+**Windows** (PowerShell):
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/harshithkala2-debug/autonomous-infrastructure-protection-system/main/install.ps1 | iex"
+```
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/harshithkala2-debug/autonomous-infrastructure-protection-system/main/install.sh | sh
+```
+
+The installer puts AIPS in its own folder (`~/.aips`) and runs `aips start`, which asks before it turns on
+protection for Claude Code and then checks that it works. Restart Claude Code and you're protected. (Read the
+installers first if you like: [install.ps1](install.ps1), [install.sh](install.sh).)
+
+| Command | What it does |
+|---|---|
+| `aips start` | turn on protection for Claude Code (safe to run again) |
+| `aips status` | is AIPS on, what it has blocked, is an agent frozen |
+| `aips unfreeze` | let a frozen agent continue, after you've checked what it did |
+| `aips stop` | turn AIPS off (your old settings are kept as a backup) |
+| `aips agent demo` | watch a hijacked agent get blocked, frozen and its changes undone (nothing on your computer changes) |
+
+**From source** (for development):
 
 ```bash
 git clone https://github.com/harshithkala2-debug/autonomous-infrastructure-protection-system.git
 cd autonomous-infrastructure-protection-system
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\Activate.ps1
 pip install -e .
-
-aips agent demo    # an AI agent hijacked by prompt injection: blocked, frozen, its changes reverted
-aips web demo      # a hub + real node processes, attacked 12 ways (~15 s)
+aips start
 ```
 
 Full setup for Windows, macOS and Linux: [docs/SETUP.md](docs/SETUP.md).

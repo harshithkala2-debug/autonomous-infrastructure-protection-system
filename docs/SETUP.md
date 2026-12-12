@@ -16,6 +16,27 @@ virtual environment before release. You need **Python 3.11 or newer** and **git*
 
 ## 1. Install
 
+### The quick way
+
+Needs Python 3.11 or newer. Paste one line:
+
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/harshithkala2-debug/autonomous-infrastructure-protection-system/main/install.ps1 | iex"
+```
+
+```bash
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/harshithkala2-debug/autonomous-infrastructure-protection-system/main/install.sh | sh
+```
+
+That's all: AIPS goes into `~/.aips`, the `aips` command is added to your PATH, and `aips start` turns on
+protection for Claude Code (it asks first, backs up your settings and checks that blocking works). Restart Claude
+Code afterwards. Then use `aips status`, `aips unfreeze` and `aips stop`. To uninstall, run `aips stop` and
+delete `~/.aips` (on macOS/Linux also `~/.local/bin/aips`).
+
+### From source (for development and the test suite)
+
 **Check Python first:**
 
 ```bash
@@ -87,7 +108,16 @@ files before they change, freezes the agent when it misbehaves and undoes what i
 aips agent demo
 ```
 
-**Turn it on for Claude Code.** Keep your virtual environment active so the hook uses this Python:
+**Turn it on for Claude Code:**
+
+```bash
+aips start          # asks first, backs up ~/.claude/settings.json, adds the hooks, checks blocking works
+aips status         # on or off, what was blocked, which agents are frozen
+aips unfreeze       # let a frozen agent continue
+aips stop           # turn it off again
+```
+
+**Or by hand.** Keep your virtual environment active so the hook uses this Python:
 
 ```bash
 aips agent install-hook                                          # prints the hook settings (changes nothing)

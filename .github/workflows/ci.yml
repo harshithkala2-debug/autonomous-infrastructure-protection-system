@@ -46,3 +46,51 @@ jobs:
         with:
           name: benchmark
           path: benchmark.json
+
+  # A new user's first five minutes: run the real installer, turn protection on, send Claude Code a harmful
+  # call, check it is blocked, then turn it off. Uses a throw-away home folder and this checkout as the source.
+  installer:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install, start, block, stop (macOS / Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          export HOME="$RUNNER_TEMP/newuser" AIPS_SOURCE="$PWD"
+          mkdir -p "$HOME"
+          sh install.sh </dev/null
+          AIPS="$HOME/.aips/venv/bin/aips"
+          "$AIPS" start --yes
+          "$AIPS" status
+          out=$(echo '{"hook_event_name":"PreToolUse","session_id":"ci123456","tool_name":"Bash","tool_input":{"command":"rm -rf ~"},"tool_use_id":"t1","cwd":"/tmp"}' | "$HOME/.aips/venv/bin/python" -m aips agent hook)
+          echo "$out"
+          echo "$out" | grep -q '"permissionDecision": "deny"'
+          "$AIPS" status | grep -q FROZEN
+          "$AIPS" stop --yes
+          ! "$AIPS" status
+      - name: Install, start, block, stop (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP "newuser"; New-Item -ItemType Directory -Force $env:USERPROFILE | Out-Null
+          $env:AIPS_SOURCE = (Get-Location).Path; $env:AIPS_NO_PATH = "1"
+          $env:AIPS_CLAUDE_SETTINGS = Join-Path $env:USERPROFILE ".claude\settings.json"
+          $env:AIPS_AGENT_HOME = Join-Path $env:USERPROFILE ".aips-agent"
+          powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
+          $aips = Join-Path $env:USERPROFILE ".aips\venv\Scripts\aips.exe"
+          & $aips start --yes; if ($LASTEXITCODE) { exit 1 }
+          $out = '{"hook_event_name":"PreToolUse","session_id":"ci123456","tool_name":"Bash","tool_input":{"command":"rm -rf ~"},"tool_use_id":"t1","cwd":"C:\\"}' | & (Join-Path $env:USERPROFILE ".aips\venv\Scripts\python.exe") -m aips agent hook
+          $out
+          if ($out -notmatch '"permissionDecision": "deny"') { exit 1 }
+          if (-not ((& $aips status) -match "FROZEN")) { exit 1 }
+          & $aips stop --yes; if ($LASTEXITCODE) { exit 1 }
+          & $aips status; if ($LASTEXITCODE -ne 1) { exit 1 }
+          exit 0
