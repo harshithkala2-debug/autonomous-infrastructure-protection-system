@@ -19,6 +19,7 @@ python -m pytest            # or: python -m unittest discover -s tests -t .
 | `tests/test_zerotrust.py` | zero-trust gates: tokens only for manifest doors; forged, edited, replayed, expired and re-bound tokens rejected; quorum (single compromised or tricked guard has no effect, two failing guards block); critical veto; EVM-style lock in both orders and explicit opt-out; forgery collapses trust until a human reset; ledger persistence; the full 15-scenario attack suite |
 | `tests/test_redteam.py` | evasion resistance: deobfuscation (quoting, IFS, braces, variables in sh/cmd/PowerShell, base64, hex, escapes, rev, PowerShell encoding and concatenation), no blow-up on hostile input; Python script analysis (aliases, subprocess, os.system, exfiltration, base64 exec, env-var paths) and its benign twins; bounded checkpoint walk; the full red-team corpus (every harmful caught, no benign stopped); runtime tracing in the sandbox (writes outside the jail refused, inline `-c` traced, normal scripts unaffected, pipelines and child processes traced, cross-process lock, kernel confinement); padding can't hide a command |
 | `tests/test_hardening.py` | outside review list, 41 tests: unauthorised IAM grants (unknown principal, project `SetIamPolicy`, end to end in the emulator); disguised `aips-` firewall rules, NaN/inf metrics; containment vs availability, Level 2 limits; expired approvals, two-person rule spelling, declared risk; rollback exceptions, failed-rollback escalation, bounded retries; approvals from before the kill switch, concurrent approvals, cleared conditions; kill switch API, agent access to control endpoints; false blocks (status reads, normal services, ordinary IAM grants, healthy systems); malformed audit entries and access events; torn audit writes, damaged lines, broken sources and detectors |
+| `tests/test_scenarios.py` | three disaster scenarios end to end ([report](SCENARIO_REPORT.md)): prompt-injected cloud wipe (10 wipe commands, disguised wipes, freeze and restore, deletes hidden in inline code, forged human approvals, backup retention, backup healed from a peer node); poisoned-email wallet drain (credential theft, GPU miners, payments, read-then-send lock at runtime, stolen cloud key frozen); supply-chain worm (push, backdoor, persistence, sandbox escape, audit edits and deletions, decision speed) |
 | `tests/test_system.py` | all 17 scenarios pass; selected scenarios across extra seeds; determinism; HTTP API (auth, incidents, approvals, metrics, audit verify, access events) |
 
 ## Scenarios and success criteria
@@ -93,6 +94,13 @@ against the code before 1.8, **16 of 41 failed**; every one is fixed (see [CHANG
 
 Fuzzing (Hypothesis, thousands of random and hostile inputs) and static analysis (Bandit) were run as well. Their
 findings are in the changelog.
+
+## Disaster scenarios (1.8.1)
+
+`python -m pytest tests/test_scenarios.py -v -s`: three real-world disasters, each a chain of attacker steps,
+checked by outcome (files still there, secret never sent, account frozen, tampering caught). All 15 tests pass.
+The first run found one real gap (a delete hidden inside inline Python ran without a checkpoint), fixed in 1.8.1.
+Full report: [SCENARIO_REPORT.md](SCENARIO_REPORT.md).
 
 ## Zero-trust attack suite
 

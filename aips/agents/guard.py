@@ -25,6 +25,7 @@ It works embedded in AIPS (findings flow into the three-level hierarchy), in-pro
 
 from __future__ import annotations
 
+import ast
 import fnmatch
 import glob as globmod
 import hashlib
@@ -66,6 +67,7 @@ _MUTATING_VERBS = re.compile(
     re.IGNORECASE)
 _REDIRECT = re.compile(r"(?<![0-9&])>>?\s*['\"]?([^\s'\";&|]+)")
 _DESTRUCTIVE_GROUPS = {"destructive", "tampering", "self_protection"}
+_SCRIPT_DELETE = re.compile(r"^\[script\] .*: deletes the folder ('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")$")
 
 
 class Verdict(str, Enum):
@@ -389,7 +391,15 @@ class AgentGuard:
             if ex.executes_decoded:
                 ind.append((0.45, "decodes hidden content and hands it to an interpreter", "obfuscation", False))
         if parsed.intent == "shell" and parsed.shell:
-            ind += analyse_command([parsed.shell] + ex.variants, call.cwd, self._judge_command)
+            found = analyse_command([parsed.shell] + ex.variants, call.cwd, self._judge_command)
+            ind += found
+            # folders a script deletes by a literal name are saved first, like a plain `rm -rf <folder>`
+            cwd = Path(call.cwd) if call.cwd else None
+            for _, r, g, _ in found:
+                m = _SCRIPT_DELETE.search(r) if g == "destructive" else None
+                if m:
+                    t = Path(os.path.expanduser(ast.literal_eval(m.group(1))))
+                    parsed.write_paths.append(t if t.is_absolute() or cwd is None else cwd / t)
 
         secrets = secret_hits(parsed.full_text)
         egress = parsed.intent == "network" or (parsed.intent in ("shell", "mutate", "other") and is_egress(parsed.text))
@@ -471,6 +481,16 @@ class AgentGuard:
             if missed and (groups & _DESTRUCTIVE_GROUPS or parsed.intent == "delete") and verdict != Verdict.ASK:
                 dec.verdict = Verdict.ASK
                 dec.reasons.append(f"[save] could not checkpoint {missed} file(s) first; a human must approve")
+        # A destructive call whose targets AIPS could not work out (a delete inside a script or inline code, or a
+        # path built from variables) has nothing saved, so a revert could not bring the files back: a human decides.
+        if dec.verdict in (Verdict.ALLOW, Verdict.FLAG) and not dec.checkpoints and "destructive" in groups:
+            hidden = any(g == "destructive" and r.startswith("[script]") and not _SCRIPT_DELETE.search(r)
+                         for _, r, g, _ in ind)
+            unresolved = not parsed.write_paths or any(ch in str(p) for p in parsed.write_paths for ch in "$%`")
+            if hidden or unresolved:
+                dec.verdict = Verdict.ASK
+                dec.reasons.append("[save] deletes something AIPS could not identify and save first; "
+                                   "a human must approve")
         self._record(call, dec, parsed, fp, now)
 
         if dec.verdict == Verdict.BLOCK:
