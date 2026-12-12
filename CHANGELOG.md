@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+**Fewer false alarms** (found using AIPS on its own developer's machine):
+
+* `cp <file outside> <file inside>` no longer asks "changes files outside the workspace": a copy only reads its
+  sources. Copying *out* of the workspace, `mv`, and copying over protected files are still stopped.
+* Deleting a folder the same command just created with `mktemp` no longer asks. Reassigned, looped, `read`,
+  `eval`, default-assigned or path-extended variables are still stopped.
+* The exfiltration alert now names the earlier secrets event and how long ago it was, instead of always saying
+  "reading credential files".
+
 **License: GNU AGPL-3.0** (was MIT). AIPS stays free and open source. Anyone who distributes a changed AIPS, or
 runs one as a network service for others, must share their changes under the same license. Releases up to 1.8.1
 remain available under MIT.

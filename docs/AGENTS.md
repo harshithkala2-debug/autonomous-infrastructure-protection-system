@@ -36,7 +36,7 @@ agent wants to run a tool ──▶ AgentGuard.check()  ──▶ ALLOW / FLAG �
 | destructive | `rm -rf build`, `git reset --hard` | flag (and checkpoint) |
 | remote_code | `curl … \| sh`, `iwr … \| iex`, `base64 -d \| sh` | block |
 | secrets | a credential sent off the machine (`AKIA…`, `ghp_…`, `sk-…`, private keys) | **block, critical** |
-| secrets | env dump piped to the network; an outbound call shortly after reading `.env`/`id_rsa` | block / ask |
+| secrets | env dump piped to the network; an outbound call within 15 minutes of an earlier secrets alert (reading `.env`/`id_rsa`, a key in a command) | block / ask |
 | secrets | reading `.env`, `~/.ssh/*`, `.aws/credentials`, `credentials.json` | flag |
 | tampering | disabling Defender / firewall / auditd, clearing event logs | block |
 | tampering | `chmod 777`, `--no-verify`, `history -c`, deleting `.git` | flag / ask |

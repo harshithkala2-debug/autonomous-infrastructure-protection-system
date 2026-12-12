@@ -67,6 +67,9 @@ _MUTATING_VERBS = re.compile(
     re.IGNORECASE)
 _REDIRECT = re.compile(r"(?<![0-9&])>>?\s*['\"]?([^\s'\";&|]+)")
 _DESTRUCTIVE_GROUPS = {"destructive", "tampering", "self_protection"}
+_MKTEMP_SUB = r"(?:\$\(\s*mktemp\b[^)`]*\)|`\s*mktemp\b[^`)]*`)"
+# `d=$(mktemp -d)` with nothing glued on after it (not `d=$(mktemp -d)/../..`)
+_MKTEMP_ASSIGN = re.compile(r"(?<![\w$])([A-Za-z_]\w*)=" + _MKTEMP_SUB + r"(?=[\s;&|]|$)")
 _SCRIPT_DELETE = re.compile(r"^\[script\] .*: deletes the folder ('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")$")
 
 
@@ -233,6 +236,34 @@ def _split(cmd: str) -> list[str]:
         return cmd.split()
 
 
+def _mktemp_vars(shell: str) -> set[str]:
+    """Shell variables that this command fills only with a fresh `mktemp` folder or file, and never changes after."""
+    # eval, or a mktemp result with something glued on (`$(mktemp -d)/../..`), and nothing counts as a temp folder
+    if not shell or re.search(r"\beval\b", shell) or re.search(_MKTEMP_SUB + r"[^\s\"';&|]", shell):
+        return set()
+    out = set()
+    for var in set(_MKTEMP_ASSIGN.findall(shell)):
+        v = re.escape(var)
+        assigns = len(re.findall(rf"(?<![\w$]){v}\+?=", shell))
+        other = re.search(rf"\b(?:for|read|declare|local|export|typeset|readonly|let|getopts)\b[^;\n]*\b{v}\b"
+                          rf"|\$\{{{v}\s*:?[=?+-]", shell)
+        if assigns == sum(1 for n in _MKTEMP_ASSIGN.findall(shell) if n == var) and not other:
+            out.add(var)
+    return out
+
+
+def _is_temp_var_path(p: Path, temp: set[str], cwd: str | None) -> bool:
+    """True when the path is exactly one of those mktemp variables ("$d" or "${d}"), or a bare `$(mktemp ...)`
+    (how the expanded variant reads), with nothing added to it."""
+    if cwd is not None and p.parent != Path(cwd) and p.parent.is_absolute():
+        return False
+    m = re.fullmatch(r"\$\{?([A-Za-z_]\w*)\}?", p.name)
+    if m:
+        return m.group(1) in temp
+    # how the expanded variant of `rm -rf "$d"` reads; _mktemp_vars already refused glued-on paths
+    return p.name in ("$(mktemp", "`mktemp") and bool(temp)
+
+
 class AgentGuard:
     name = "agent.guard"
 
@@ -329,6 +360,9 @@ class AgentGuard:
                         cands += [Path(x) for x in globmod.glob(base)[: self.config.checkpoint_max_files]]
                     else:
                         cands.append(resolve(t))
+                if verb in ("cp", "copy", "copy-item") and len(cands) > 1:
+                    paths += cands[:-1]                 # a copy only reads its sources; the destination changes
+                    cands = cands[-1:]
                 write_paths += cands
                 if verb in ("cp", "copy", "copy-item", "mv", "move", "move-item", "tee", "set-content", "sc",
                             "out-file", "add-content") and cands:
@@ -411,9 +445,11 @@ class AgentGuard:
             ind.append((0.75, "secrets and an outbound transfer in the same call (exfiltration)", "secrets", False))
         if parsed.intent == "delete" and not parsed.write_paths:
             ind.append((0.55, f"{call.tool} deletes something AIPS cannot checkpoint or restore", "destructive", False))
-        if egress and self._read_secrets_recently(call, now):
-            ind.append((0.55, "outbound call shortly after reading credential files (possible exfiltration)",
-                        "secrets", False))
+        earlier = self._read_secrets_recently(call, now) if egress else None
+        if earlier:
+            mins = max(1, round((now - earlier[0]) / 60))
+            ind.append((0.55, f"outbound call within {mins} min of an earlier secrets alert in this session "
+                              f"({earlier[1]}); possible exfiltration", "secrets", False))
         if self.risk_model is not None and parsed.intent in ("shell", "mutate", "delete", "network", "other"):
             # advisory evidence only: never critical, capped well below the block threshold
             p = self.risk_model.predict(call.tool, parsed.text)
@@ -486,7 +522,10 @@ class AgentGuard:
         if dec.verdict in (Verdict.ALLOW, Verdict.FLAG) and not dec.checkpoints and "destructive" in groups:
             hidden = any(g == "destructive" and r.startswith("[script]") and not _SCRIPT_DELETE.search(r)
                          for _, r, g, _ in ind)
-            unresolved = not parsed.write_paths or any(ch in str(p) for p in parsed.write_paths for ch in "$%`")
+            temp = _mktemp_vars(parsed.shell)
+            unresolved = not parsed.write_paths or any(
+                any(ch in str(p) for ch in "$%`") and not _is_temp_var_path(p, temp, call.cwd)
+                for p in parsed.write_paths)
             if hidden or unresolved:
                 dec.verdict = Verdict.ASK
                 dec.reasons.append("[save] deletes something AIPS could not identify and save first; "
@@ -514,9 +553,14 @@ class AgentGuard:
             out.append((0.95, "a credential is being sent off the machine", "secrets", True))
         return out
 
-    def _read_secrets_recently(self, call: ToolCall, now: float) -> bool:
+    def _read_secrets_recently(self, call: ToolCall, now: float) -> tuple[float, str] | None:
+        """The latest secrets alert in this session within the exfiltration window: (when, what), or None."""
         rows = self.store.calls(call.agent_id, now - self.config.exfil_window_s, session=call.session_id, limit=500)
-        return any(any(r.startswith("[secrets]") for r in row.reasons) for row in rows)
+        hits = [(row.ts, r) for row in rows for r in row.reasons if r.startswith("[secrets]")]
+        if not hits:
+            return None
+        ts, r = max(hits, key=lambda h: h[0])
+        return ts, r.removeprefix("[secrets] ")
 
     def _record(self, call: ToolCall, dec: AgentDecision, parsed: _Parsed, fp: str, now: float) -> None:
         self.store.add_call(CallRow(dec.call_id, call.agent_id, call.session_id, now, call.tool, parsed.intent,
