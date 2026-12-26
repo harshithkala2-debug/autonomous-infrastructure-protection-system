@@ -6,6 +6,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -223,6 +224,9 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(len(self.raw("GET", "/audit?limit=0")[1]), 1)
         self.assertEqual(self.raw("GET", "/audit?limit=-1")[0], 400)
         self.aips.status = lambda: 1 / 0
+        off = logging.root.manager.disable            # other test files switch logging off for the whole run
+        logging.disable(logging.NOTSET)
+        self.addCleanup(logging.disable, off)
         with self.assertLogs("aips.api", "ERROR"):
             self.assertEqual(self.raw("GET", "/status"), (500, {"error": "internal error"}))
 

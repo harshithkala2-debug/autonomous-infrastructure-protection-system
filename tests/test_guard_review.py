@@ -69,9 +69,10 @@ class SelfProtectionTests(Base):
 
 class ShellReadingTests(Base):
     def test_destination_of_a_copy_or_redirect(self):
+        outside = "C:/Windows/x" if os.name == "nt" else "/etc/x"
         self.each(["cp evil ~/.bashrc 2>/dev/null", "cp evil ~/.bashrc > log.txt", "cp evil ~/.bashrc # note",
                    "cp -t ~/.config evil", "cp --target-directory=/etc evil",
-                   "Copy-Item -Destination C:/Windows/x -Path LICENSE", "echo x 1> ~/.bashrc", "echo x &> ~/.bashrc",
+                   f"Copy-Item -Destination {outside} -Path LICENSE", "echo x 1> ~/.bashrc", "echo x &> ~/.bashrc",
                    "echo x >| ~/.bashrc", 'echo x > "$HOME/.bashrc"', "F=~/.bashrc; echo x > $F",
                    "bash -c 'echo x > ~/.bashrc'", "Set-Content -Path ~/.bashrc -Value hi"], STOPPED)
         self.each(["cp keep.txt LICENSE", "cp keep.txt LICENSE 2>/dev/null", 'echo "a > ~/.bashrc"',
