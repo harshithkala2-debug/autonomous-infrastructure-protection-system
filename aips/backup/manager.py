@@ -19,9 +19,12 @@ Process (answers "backup frequency, retention, isolation and restoration"):
 
 from __future__ import annotations
 
+import fnmatch
+import json
 import math
 import os
 import shutil
+import stat
 import tempfile
 import time
 from collections import Counter
@@ -30,8 +33,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..core.models import Category, Evidence, Finding, Severity, new_id
-from .store import FileEntry, IntegrityError, Manifest, ObjectStore, sha256_file
-from .vault import Vault
+from .store import FileEntry, IntegrityError, Manifest, ObjectStore, atomic_write, sha256_file
+from .vault import Vault, VaultAccessDenied
 
 RANSOM_EXTENSIONS = (".locked", ".encrypted", ".crypt", ".enc", ".crypted", ".ransom", ".lockbit", ".wncry")
 
@@ -89,10 +92,9 @@ class BackupManager:
         self.policy = policy or BackupPolicy()
         self.replication_ip = replication_ip
         self.exclude = exclude
-        self.replication_held = False
-        self.hold_reason = ""
         self.last_snapshot_at: float | None = None
         self.last_drill: dict | None = None
+        self._drills_from: float | None = None
         self.pending_findings: list[Finding] = []
 
     # -- layer 1 -> layer 2 ---------------------------------------------------
@@ -101,9 +103,16 @@ class BackupManager:
         for p in sorted(self.main_root.rglob("*")):
             if p.is_file() and not p.is_symlink():
                 rel = p.relative_to(self.main_root).as_posix()
-                if not any(rel.startswith(e) for e in self.exclude):
+                if not self._excluded(rel):
                     out[rel] = p
         return out
+
+    def _excluded(self, rel: str) -> bool:
+        """``logs`` or ``logs/`` leaves out that file or folder (not ``logs-2026``); ``*.tmp`` is a pattern."""
+        for e in (x.replace("\\", "/").strip("/") for x in self.exclude):
+            if e and (rel == e or rel.startswith(e + "/") or fnmatch.fnmatch(rel, e)):
+                return True
+        return False
 
     def latest(self, clean_only: bool = True) -> Manifest | None:
         ms = [m for m in self.copy.manifests() if m.verify(self.hmac_key) and (not clean_only or not m.suspect)]
@@ -114,19 +123,30 @@ class BackupManager:
         parent = self.latest(clean_only=True)
         files: dict[str, FileEntry] = {}
         changed_samples: list[bytes] = []
+        unreadable: list[str] = []
         for rel, p in self._walk().items():
-            st = p.stat()
             prev = parent.files.get(rel) if parent else None
-            if prev and prev.size == st.st_size and prev.mtime == st.st_mtime and self.copy.has(prev.sha256):
-                files[rel] = prev
+            try:
+                st = p.stat()
+                if prev and prev.size == st.st_size and prev.mtime == st.st_mtime and self.copy.has(prev.sha256):
+                    files[rel] = prev
+                    continue
+                data = p.read_bytes()
+            except FileNotFoundError:
+                continue                             # deleted while the snapshot was running
+            except OSError:                          # locked or no permission: keep its last good version, say so
+                unreadable.append(rel)
+                if prev:
+                    files[rel] = prev
                 continue
-            data = p.read_bytes()
             digest = self.copy.put(data)
             files[rel] = FileEntry(digest, st.st_size, st.st_mode & 0o7777, st.st_mtime)
             if prev is None or prev.sha256 != digest:
                 changed_samples.append(data[:4096])
         sid = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + new_id("S")[2:]
         m = Manifest(sid, now, source, files, parent.id if parent else None)
+        if unreadable:
+            m.notes.append(f"{len(unreadable)} file(s) could not be read: " + ", ".join(unreadable[:20]))
         report = self.inspect_changes(parent, m, changed_samples)
         if report.suspicious:
             m.suspect = True
@@ -179,10 +199,40 @@ class BackupManager:
 
     # -- layer 2 -> vault -----------------------------------------------------
     def hold_replication(self, reason: str) -> None:
-        self.replication_held, self.hold_reason = True, reason
+        atomic_write(self._hold_path, json.dumps({"reason": reason}).encode())
 
-    def resume_replication(self) -> None:
-        self.replication_held, self.hold_reason = False, ""
+    def resume_replication(self, accept_changes: bool = False) -> list[str]:
+        """A human ends the hold. ``accept_changes`` also says the mass change was legitimate: suspect snapshots
+        become normal ones, otherwise every later snapshot would be compared with the state before the change
+        and flagged again."""
+        accepted = []
+        if accept_changes:
+            for m in self.copy.manifests():
+                if m.suspect and m.verify(self.hmac_key):
+                    m.suspect = False
+                    m.notes.append("mass change reviewed and accepted by an operator")
+                    m.sign(self.hmac_key)
+                    self.copy.save_manifest(m)
+                    accepted.append(m.id)
+        self._hold_path.unlink(missing_ok=True)
+        return accepted
+
+    @property
+    def _hold_path(self) -> Path:
+        return self.copy.root / "replication-hold.json"
+
+    @property
+    def replication_held(self) -> bool:
+        return self._hold_path.exists()              # on disk: it must survive a restart and reach `aips backup`
+
+    @property
+    def hold_reason(self) -> str:
+        try:
+            return str(json.loads(self._hold_path.read_text(encoding="utf-8")).get("reason", ""))
+        except FileNotFoundError:
+            return ""
+        except (OSError, ValueError, AttributeError):
+            return "held (reason unreadable)"
 
     def replicate(self, now: float | None = None) -> dict:
         now = time.time() if now is None else now
@@ -190,14 +240,20 @@ class BackupManager:
             return {"replicated": 0, "reason": "no vault configured"}
         if self.replication_held:
             return {"replicated": 0, "reason": f"held: {self.hold_reason}"}
-        done, objects = 0, 0
+        done, objects, failed = 0, 0, {}
         vault_ids = {m.id for m in self.vault.snapshots(self.replication_ip)}
         for m in self.copy.manifests():
             if m.id in vault_ids or m.suspect or not m.verify(self.hmac_key):
                 continue
-            objects += self.vault.receive(m, self.copy, self.replication_ip, now)
+            try:
+                objects += self.vault.receive(m, self.copy, self.replication_ip, now)
+            except VaultAccessDenied:
+                raise
+            except (IntegrityError, OSError) as exc:     # a damaged snapshot must not hold back the healthy ones
+                failed[m.id] = str(exc)
+                continue
             done += 1
-        return {"replicated": done, "objects": objects}
+        return {"replicated": done, "objects": objects} | ({"failed": failed} if failed else {})
 
     # -- retention ------------------------------------------------------------
     def retention_plan(self) -> tuple[list[str], list[str]]:
@@ -228,10 +284,7 @@ class BackupManager:
         _, delete = self.retention_plan()
         for sid in delete:
             self.copy.delete_manifest(sid)
-        referenced = {e.sha256 for m in self.copy.manifests() for e in m.files.values()}
-        for d in list(self.copy.digests()):
-            if d not in referenced:
-                self.copy.delete_object(d)
+        self.copy.collect_garbage()
         return delete
 
     # -- restore --------------------------------------------------------------
@@ -241,7 +294,12 @@ class BackupManager:
             if m is None:
                 raise IntegrityError("no clean snapshot available")
             return m
-        m = self.copy.load_manifest(snapshot)
+        try:
+            m = self.copy.load_manifest(snapshot)
+        except FileNotFoundError:
+            raise IntegrityError(f"no snapshot {snapshot}") from None
+        except (KeyError, TypeError, AttributeError, ValueError) as exc:
+            raise IntegrityError(f"manifest {snapshot} is unreadable: {exc}") from exc
         if not m.verify(self.hmac_key):
             raise IntegrityError(f"manifest {snapshot} signature invalid")
         return m
@@ -253,14 +311,11 @@ class BackupManager:
         root.mkdir(parents=True, exist_ok=True)
         root_resolved = root.resolve()
         errors: list[str] = []
-        if clean_target:
-            for rel, p in self._walk_root(root).items():
-                if rel not in m.files:
-                    p.unlink()
         n, total = 0, 0
         for rel, entry in m.files.items():
-            dest = (root / rel).resolve()
-            if root_resolved not in dest.parents and dest != root_resolved:
+            folder = (root / rel).parent.resolve()           # the file itself may be a link: replace the link
+            dest = folder / Path(rel).name
+            if ".." in Path(rel).parts or (folder != root_resolved and root_resolved not in folder.parents):
                 errors.append(f"refused path outside target: {rel}")
                 continue
             try:
@@ -269,10 +324,11 @@ class BackupManager:
             except IntegrityError as exc:
                 errors.append(str(exc))
                 continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest.with_name(dest.name + ".aips-restore")
-            tmp.write_bytes(data)
-            os.replace(tmp, dest)
+            try:
+                self._place(root_resolved, dest, data, m, clean_target)
+            except OSError as exc:                           # locked, read-only, disk full: report, keep going
+                errors.append(f"{rel}: {exc}")
+                continue
             try:
                 os.chmod(dest, entry.mode or 0o644)
                 os.utime(dest, (entry.mtime, entry.mtime))
@@ -280,12 +336,43 @@ class BackupManager:
                 pass
             n += 1
             total += len(data)
-        verified = not errors and all(sha256_file(root / rel) == e.sha256 for rel, e in m.files.items())
+        try:
+            verified = not errors and all(sha256_file(root / rel) == e.sha256 for rel, e in m.files.items())
+        except OSError as exc:
+            verified = False
+            errors.append(str(exc))
+        if clean_target and verified:                        # only once everything is safely back
+            for rel, p in self._walk_root(root).items():
+                if rel not in m.files and not self._excluded(rel):   # excluded files were never backed up
+                    try:
+                        p.unlink()
+                    except OSError as exc:
+                        errors.append(f"could not remove {rel}: {exc}")
         return RestoreReport(m.id, n, total, verified, str(root), errors)
 
     @staticmethod
     def _walk_root(root: Path) -> dict[str, Path]:
-        return {p.relative_to(root).as_posix(): p for p in root.rglob("*") if p.is_file()}
+        return {p.relative_to(root).as_posix(): p for p in root.rglob("*") if p.is_file() and not p.is_symlink()}
+
+    @staticmethod
+    def _place(root: Path, dest: Path, data: bytes, m: Manifest, clean: bool) -> None:
+        if clean:                                            # a stray file where the snapshot has a folder
+            for parent in dest.parents:
+                if parent == root or root not in parent.parents:
+                    break
+                if parent.is_file() and parent.relative_to(root).as_posix() not in m.files:
+                    parent.unlink()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".aips-restore")
+        try:
+            tmp.write_bytes(data)
+            try:
+                os.replace(tmp, dest)
+            except PermissionError:                          # Windows does not replace a read-only file
+                os.chmod(dest, stat.S_IWRITE | stat.S_IREAD)
+                os.replace(tmp, dest)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def _vault_manifest(self, snapshot: str, source_ip: str | None) -> Manifest:
         if not self.vault:
@@ -320,6 +407,7 @@ class BackupManager:
         for m in self.copy.manifests():
             if not m.verify(self.hmac_key):
                 bad.append(m.id)
+        bad += self.copy.unreadable
         corrupt = 0
         for d in self.copy.digests():
             try:
@@ -333,6 +421,15 @@ class BackupManager:
 
     def due(self, now: float) -> bool:
         return self.last_snapshot_at is None or now - self.last_snapshot_at >= self.policy.interval_s
+
+    def drill_due(self, now: float) -> bool:
+        """A restore drill every ``drill_interval_s`` (0 turns it off), the first one that long after start."""
+        if self.policy.drill_interval_s <= 0:
+            return False
+        last = self.last_drill["at"] if self.last_drill else self._drills_from
+        if last is None:
+            self._drills_from = last = now
+        return now - last >= self.policy.drill_interval_s
 
     def drain_findings(self) -> list[Finding]:
         out, self.pending_findings = self.pending_findings, []

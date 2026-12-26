@@ -1,6 +1,72 @@
 # Changelog
 
-## Unreleased
+## 1.9.0
+
+**Full code review.** All the code that protects something was read line by line (not the demo and scenario scripts),
+and the bugs found were fixed, with 101 new tests (`tests/test_guard_review.py`, `tests/test_infra_review.py`). To update an older copy, run the installer again: it
+used to leave an existing install as it was, and now replaces it.
+
+*Agent guard*
+
+* **An agent could turn AIPS off.** `aips stop`, `aips unfreeze` and calling AIPS's own Python code were not covered
+  by the self-protection rules. Now they are blocked, as is changing AIPS's installation or records.
+* **Wipes in disguise** (`cd ~ && rm -rf *`, `rm -rf "$HOME"/`, `ls | xargs rm -rf`, deletes behind `sudo`, `env` or
+  `xargs`) are recognised, because paths are now worked out from the folder the command is really in.
+* **Fewer false alarms:** text in commit messages, heredocs and search patterns is no longer judged as a command, and
+  one secret read is no longer counted twice.
+* The hook reads Claude Code's input as UTF-8 on every machine (accents and emoji could break it on Windows), learns
+  about failed calls, and writes the settings file in one step so that a crash can't damage it.
+* Reverting keeps file permissions and doesn't follow links. One file that can't be saved no longer stops the others
+  from being saved. Old blocks no longer count towards a new freeze after a human unfroze the agent.
+* Sandbox: links that lead out of the project are not copied in, and changes are not copied back through links.
+* Zero trust: a token can be used only once even when two calls race for it.
+
+*Control loop, API and audit log*
+
+* **`aips run` never wrote its audit log to disk.** A new, empty log counted as "none", so the records were kept in
+  memory and lost at exit. `aips audit verify` said OK for the missing file; now it says there is none.
+* **Audit log:** records cut off the end are detected (signed `audit.jsonl.head` file), several processes can write one
+  log, and `verify` never changes the file. `aips audit verify` reads hex keys the way `aips run` does, so correct
+  logs no longer fail.
+* Approvals without an open incident (late reverts of a frozen account) were accepted but never carried out.
+* A host counted as isolated even when isolating it had failed. Closing one incident could end the containment of
+  another. Approvals of a closed incident stayed valid.
+* One failing cycle no longer stops `aips run`, and a finding that can't be escalated is reported instead of lost.
+* The API answers malformed input properly, drops silent connections, and refuses ambiguous values such as
+  `"grant": "false"`, which used to count as *yes*.
+* Learning: a strategy that did nothing gets no credit, and incidents of different runs are no longer mixed up.
+
+*Backups, telemetry and intelligence*
+
+* A clean restore deleted files *before* restoring and also removed excluded files. Now it deletes only after
+  everything is back, and leaves excluded files alone.
+* One unreadable file or damaged manifest no longer stops all backups, and never leads to data being deleted.
+  Losing the vault's lock file no longer unlocks the vault.
+* The replication hold survives restarts. New: `aips backup resume [--accept-changes]`, `aips backup restore
+  --from-vault`, and automatic restore drills. Backup commands return an error code when something is wrong.
+* `exclude` entries are now exact names, folders or patterns: `logs` no longer also excludes `logs-2026`.
+* Telemetry files survive bad lines, half-written lines and rotation. HTTP probes can expect an error status.
+  Secrets are masked in drift evidence. Command templates refuse values that would become options.
+* Vulnerabilities: the fix for the installed branch is named, OpenSSL letters (`1.1.1a`) are patches, and an unknown
+  version is "possible" instead of confirmed or cleared. The NVD API key is sent to NVD only.
+
+*Google Cloud*
+
+* **Blocking a port could hit other machines:** the rule used the VM's shared tags, or the whole network when it had
+  none. It now uses a tag of its own, and the rollback removes both.
+* Expired tokens are renewed, network errors retried, and an unreachable API is "unknown" instead of an error.
+
+*AIPS web*
+
+* `aips web revoke` and a passphrase reset take effect on a running hub, which used to overwrite the revocation.
+* An honest node was quarantined when its result came late or after a hub restart. A job was lost when the only
+  sandbox node missed its lease. Long jobs were given to a second node while still running.
+* Nodes never exceed their own sandbox limits. Key files are private from the moment they are created. One silent
+  client can no longer block a hub that uses TLS. Approval texts are shown without control characters.
+* The hub remembers after a restart which nodes hold copies, so it can still repair storage.
+
+**New limits documented:** what a restart forgets ([docs/OPERATIONS.md](docs/OPERATIONS.md)) and what happens when the
+Claude Code hook can't run ([docs/AGENTS.md](docs/AGENTS.md)).
 
 **Fewer false alarms** (found using AIPS on its own developer's machine):
 

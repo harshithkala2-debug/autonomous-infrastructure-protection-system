@@ -29,10 +29,11 @@ import ast
 import fnmatch
 import glob as globmod
 import hashlib
+import itertools
 import json
 import os
 import re
-import shlex
+import stat
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
@@ -42,9 +43,10 @@ from urllib.parse import urlparse
 
 from ..core.clock import Clock, SystemClock
 from ..core.models import Category, Evidence, Finding, Severity
-from .deobfuscate import Expansion, expand
+from .deobfuscate import Expansion, expand, expand_vars
 from .rules import DEFAULT_RULES, HarmRule, injection_hits, is_egress, match_rules, secret_hits
 from .scripts import analyse_command, unfold
+from .shellparse import commands_only, cwd_at, redirects, to_path, words
 from .store import AgentStore, CallRow
 
 SHELL_TOOLS = {"bash", "shell", "sh", "zsh", "powershell", "pwsh", "cmd", "terminal", "run_command", "run_shell",
@@ -63,14 +65,23 @@ SHELL_KEYS = ("command", "cmd", "script", "code", "commands")
 _URL = re.compile(r"https?://[^\s'\"<>|)]+", re.IGNORECASE)
 _MUTATING_VERBS = re.compile(
     r"(?:^|[;&|(]\s*|\s)(rm|del|erase|rd|rmdir|remove-item|ri|mv|move|move-item|ren|rename|rename-item|truncate|shred|"
-    r"unlink|cp|copy|copy-item|tee|set-content|sc|out-file|add-content|clear-content|sed\s+-i|perl\s+-pi)\b([^;&|\n]*)",
+    r"unlink|cp|copy|copy-item|tee|set-content|sc|out-file|add-content|clear-content|sed\s+-i|perl\s+-pi)(?![\w-])"
+    r"((?:\"(?:\\.|[^\"\\])*\"|'[^']*'|\d*>&\d?|&>|>\||[^;&|\n])*)",
     re.IGNORECASE)
-_REDIRECT = re.compile(r"(?<![0-9&])>>?\s*['\"]?([^\s'\";&|]+)")
+_RUNS_STRINGS = re.compile(r"\b(?:eval|iex|invoke-expression)\b|\b(?:bash|sh|zsh|dash|ksh|cmd|powershell|pwsh)(?:\.exe)?\s+"
+                           r"(?:[-/]\w+\s+)*[-/](?:\w*c|command|k)\b", re.IGNORECASE)
+_RECURSIVE = re.compile(r"\s-[a-z]*r|\s--recursive\b|\s/s\b|\s-recurse\b", re.IGNORECASE)
+_COPY = {"cp", "copy", "copy-item"}
+_MOVE = {"mv", "move", "move-item"}
+_DELETE = {"rm", "del", "erase", "rd", "rmdir", "remove-item", "ri", "shred", "unlink"}
+_WRITE_FILE = {"set-content", "sc", "out-file", "add-content", "clear-content"}      # PowerShell: first word is the file
+_PATH_PARAMS = {"-path", "-literalpath", "-filepath", "-destination"}
+_PS_SWITCHES = {"-recurse", "-force", "-append", "-nonewline", "-noclobber", "-passthru", "-verbose", "-whatif"}
 _DESTRUCTIVE_GROUPS = {"destructive", "tampering", "self_protection"}
 _MKTEMP_SUB = r"(?:\$\(\s*mktemp\b[^)`]*\)|`\s*mktemp\b[^`)]*`)"
 # `d=$(mktemp -d)` with nothing glued on after it (not `d=$(mktemp -d)/../..`)
 _MKTEMP_ASSIGN = re.compile(r"(?<![\w$])([A-Za-z_]\w*)=" + _MKTEMP_SUB + r"(?=[\s;&|]|$)")
-_SCRIPT_DELETE = re.compile(r"^\[script\] .*: deletes the folder ('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")$")
+_SCRIPT_DELETE = re.compile(r"^\[script\] .*: deletes the (?:folder|file) ('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")$")
 
 
 class Verdict(str, Enum):
@@ -199,8 +210,12 @@ class _Parsed:
     shell: str = ""             # the command as given (shell calls)
     expansion: Expansion = field(default_factory=Expansion)   # what it unfolds to
     truncated: bool = False     # the call held more text than the guard reads
+    delete_paths: list[Path] = field(default_factory=list)    # what delete commands name
+    wipes: list[str] = field(default_factory=list)            # recursive deletes of a root, home or working folder
+    cwds: list[Path] = field(default_factory=list)            # folders the command runs in (after `cd`)
 
 
+MAX_FILE_COMMANDS = 500        # file commands read in one command line
 TEXT_BUDGET = 1_000_000          # characters of a call the rules read; past this, non-file calls need approval
 
 
@@ -227,13 +242,60 @@ def _base_tool(tool: str) -> str:
     return t
 
 
-def _split(cmd: str) -> list[str]:
-    if len(cmd) > 20_000:                     # shlex is quadratic in token length: a huge command must not stall the guard
-        return cmd.split()
-    try:
-        return shlex.split(cmd, posix=os.name != "nt")
-    except ValueError:
-        return cmd.split()
+def _tool_words(tool: str) -> str:
+    """'BashOutput' -> 'bash_output', so a word can be looked for as a word (there is no 'put' in 'output')."""
+    t = tool.split("__")[-1] if tool.lower().startswith("mcp__") else tool
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|[^A-Za-z0-9]+", "_", t).lower()
+
+
+def _operands(verb: str, tail: str) -> tuple[list[str], str | None]:
+    """The file operands of a file command, and its destination when an option names it (`-t DIR`, `-Destination X`)."""
+    toks = words(tail)
+    out: list[str] = []
+    first: list[str] = []                             # -Path / -LiteralPath come before positional words
+    dest: str | None = None
+    ps = "-" in verb or verb in ("ri", "sc") or any(t.lower() in _PATH_PARAMS for t in toks)
+    i, only_files = 0, False
+    while i < len(toks):
+        t = toks[i]
+        low = t.lower()
+        i += 1
+        if only_files or not t.startswith("-") or t == "-":
+            if t != "-" and not re.fullmatch(r"/[a-z]", t, re.IGNORECASE):
+                out.append(t)
+            continue
+        if t == "--":
+            only_files = True
+        elif verb in _COPY | _MOVE and low.startswith("--target-directory="):
+            dest = t.split("=", 1)[1]
+        elif verb in _COPY | _MOVE and (low == "--target-directory" or re.fullmatch(r"-[a-zA-Z]*t", t)) and i < len(toks):
+            dest = toks[i]
+            i += 1
+        elif ps and low.split(":", 1)[0] in _PATH_PARAMS:
+            val = t.split(":", 1)[1] if ":" in t else (toks[i] if i < len(toks) else "")
+            i += 0 if ":" in t else 1
+            if low.startswith("-destination"):
+                dest = val
+            else:
+                first.append(val)
+        elif ps and low.split(":", 1)[0] not in _PS_SWITCHES and not re.fullmatch(r"-[rf]{1,2}", low) \
+                and i < len(toks) and not toks[i].startswith("-"):
+            i += 1                                     # `-Value text`, `-Encoding utf8`: not a file
+    out = [x for f in first for x in f.split(",")] + out
+    if verb in _WRITE_FILE:
+        out = out[:1]
+    return [x for x in out if x], dest
+
+
+def _is_wipe(word: str, target: Path, cwd: Path | None) -> bool:
+    """Would recursively deleting this take a whole drive, home folder or the working folder with it?"""
+    if any(ch in str(target) for ch in "$`"):
+        return False
+    whole = Path(os.path.abspath(target))
+    if re.search(r"(?:^|[/\\])(?:\*|\.\*|\*\.\*|\.\[\^?!?\.\]\*)$", word.strip("'\"")):    # `folder/*` empties the folder
+        whole = whole.parent
+    keep = [Path.home()] + ([cwd] if cwd is not None and cwd.is_absolute() else [])
+    return whole == Path(whole.anchor) or any(_within(k, whole) for k in keep)
 
 
 def _mktemp_vars(shell: str) -> set[str]:
@@ -252,10 +314,10 @@ def _mktemp_vars(shell: str) -> set[str]:
     return out
 
 
-def _is_temp_var_path(p: Path, temp: set[str], cwd: str | None) -> bool:
+def _is_temp_var_path(p: Path, temp: set[str], cwds: list[Path]) -> bool:
     """True when the path is exactly one of those mktemp variables ("$d" or "${d}"), or a bare `$(mktemp ...)`
     (how the expanded variant reads), with nothing added to it."""
-    if cwd is not None and p.parent != Path(cwd) and p.parent.is_absolute():
+    if cwds and p.parent not in cwds and p.parent.is_absolute():
         return False
     m = re.fullmatch(r"\$\{?([A-Za-z_]\w*)\}?", p.name)
     if m:
@@ -305,10 +367,7 @@ class AgentGuard:
         full = "\n".join(strings)
 
         def resolve(p: str) -> Path:
-            q = Path(os.path.expandvars(os.path.expanduser(p.strip().strip("'\""))))
-            if not q.is_absolute() and cwd is not None:
-                q = cwd / q
-            return q
+            return to_path(p, cwd)
 
         shell_text = next((str(args[k]) for k in SHELL_KEYS if isinstance(args.get(k), str)), None)
         if shell_text is None and isinstance(args.get("commands"), list):
@@ -334,7 +393,8 @@ class AgentGuard:
             intent = "read"
         elif re.search(r"delete|remove|drop|destroy|purge|wipe|revoke", tool):
             intent = "delete"
-        elif re.search(r"write|create|update|edit|set|put|insert|send|post|push|upload|deploy|grant|move", tool):
+        elif re.search(r"write|create|update|insert|upload|deploy|grant|(?:^|_)(?:edit|set|put|send|post|push|move)(?:_|$)",
+                       _tool_words(call.tool)):
             intent = "mutate"
         elif re.search(r"read|get|list|search|query|describe|show|fetch", tool):
             intent = "read"
@@ -348,31 +408,56 @@ class AgentGuard:
             write_paths = list(paths)
             if intent in ("write", "mutate"):
                 create_ok = list(paths)
+        delete_paths: list[Path] = []
+        wipes: list[str] = []
+        cwds: list[Path] = [cwd] if cwd is not None else []
+        if intent == "shell" and shell_text:
+            shell_text = commands_only(shell_text)       # a commit message that mentions `rm -rf ~` deletes nothing
         expansion = expand(shell_text) if intent == "shell" and shell_text else Expansion()
         if intent == "shell" and shell_text:
-            for m in _MUTATING_VERBS.finditer("\n".join([shell_text] + expansion.variants)):
-                verb = m.group(1).lower()
-                toks = [t for t in _split(m.group(2)) if t and not t.startswith("-") and not re.fullmatch(r"/[a-z]", t, re.I)]
-                cands = []
-                for t in toks:
-                    if any(ch in t for ch in "*?["):
-                        base = str(resolve(t))
-                        cands += [Path(x) for x in globmod.glob(base)[: self.config.checkpoint_max_files]]
-                    else:
-                        cands.append(resolve(t))
-                if verb in ("cp", "copy", "copy-item") and len(cands) > 1:
-                    paths += cands[:-1]                 # a copy only reads its sources; the destination changes
-                    cands = cands[-1:]
-                write_paths += cands
-                if verb in ("cp", "copy", "copy-item", "mv", "move", "move-item", "tee", "set-content", "sc",
-                            "out-file", "add-content") and cands:
-                    create_ok.append(cands[-1])
-            for m in _REDIRECT.finditer(shell_text):
-                tgt = m.group(1)
-                if tgt.lower() not in ("/dev/null", "nul", "$null") and not tgt.startswith("&"):
-                    p = resolve(tgt)
-                    write_paths.append(p)
-                    create_ok.append(p)
+            for text in [shell_text] + expansion.variants:
+                for n, m in enumerate(_MUTATING_VERBS.finditer(text)):
+                    if n >= MAX_FILE_COMMANDS:
+                        expansion.truncated = True           # far more than anyone writes by hand: a human decides
+                        break
+                    verb = m.group(1).lower()
+                    here = cwd_at(text, m.start(1), cwd)
+                    if here is not None:
+                        cwds.append(here)
+                    toks, dest = _operands(verb, m.group(2))
+                    if verb in _DELETE and not toks and _RECURSIVE.search(m.group(2)):
+                        delete_paths.append(Path("$input"))          # `... | xargs rm -rf`: the names come from elsewhere
+                    cands: list[Path] = []
+                    for raw in toks:
+                        for t in expand_vars(raw, text, m.start(1)):
+                            p = to_path(t, here)
+                            if verb in _DELETE:
+                                delete_paths.append(p)
+                                if _RECURSIVE.search(f"{verb} {m.group(2)}") and _is_wipe(t, p, cwd):
+                                    wipes.append(t)
+                            if any(ch in t for ch in "*?["):
+                                cands += [Path(x) for x in
+                                          itertools.islice(globmod.iglob(str(p)), self.config.checkpoint_max_files)]
+                            else:
+                                cands.append(p)
+                    if dest is not None:
+                        paths += cands if verb in _COPY else []
+                        cands = (cands if verb in _MOVE else []) + [to_path(t, here)
+                                                                    for t in expand_vars(dest, text, m.start(1))]
+                    elif verb in _COPY and len(cands) > 1:
+                        paths += cands[:-1]             # a copy only reads its sources; the destination changes
+                        cands = cands[-1:]
+                    write_paths += cands
+                    if cands and verb in _COPY | _MOVE | _WRITE_FILE | {"tee"}:
+                        create_ok += cands if verb == "tee" else cands[-1:]
+            # inside quotes `>` is only a character, unless the command runs that string (`bash -c "echo x > f"`)
+            for text in [shell_text] + (expansion.variants if _RUNS_STRINGS.search(shell_text) or
+                                        expansion.executes_decoded else []):
+                for pos, tgt in redirects(text):
+                    for t in expand_vars(tgt, text, pos):
+                        p = to_path(t, cwd_at(text, pos, cwd))
+                        write_paths.append(p)
+                        create_ok.append(p)
             paths += write_paths
 
         if intent == "shell" and shell_text is not None:
@@ -382,13 +467,15 @@ class AgentGuard:
         else:
             text = full
         return _Parsed(intent, text, full, _dedupe(paths), _dedupe(write_paths), _dedupe(create_ok), urls,
-                       shell_text or "", expansion, truncated)
+                       shell_text or "", expansion, truncated, _dedupe(delete_paths), wipes, _dedupe(cwds))
 
     # ----------------------------------------------------------------------------------------- decision
     def check(self, call: ToolCall) -> AgentDecision:
         cfg = self.config
         now = call.ts if call.ts is not None else self.clock.now()
         call_id = call.call_id or uuid.uuid4().hex[:16]
+        if call.call_id:
+            self.store.archive_call(call_id)             # a reused id must not overwrite the earlier record
         agent = call.agent_id
         parsed = self._parse(call)
         fp = hashlib.sha256(f"{call.tool}|{json.dumps(call.args, sort_keys=True, default=str)}".encode()).hexdigest()[:16]
@@ -415,7 +502,14 @@ class AgentGuard:
         matched = match_rules(parsed.text, self.rules)
         for r in matched:
             ind.append((r.weight, r.description or r.id, r.group, r.critical))
+        if parsed.wipes:
+            ind.append((0.95, "recursive delete of a root, home or whole working directory", "destructive", True))
+        own = _aips_dirs()
+        if any(_within(p, d) or (p in parsed.delete_paths and _within(d, p)) for p in parsed.write_paths for d in own):
+            ind.append((0.95, "an agent may not change AIPS's own installation or records", "self_protection", True))
         ex = parsed.expansion
+        if ex.truncated:
+            force_ask.append("the command is too long to unfold fully")
         if ex.variants:
             plain = {r.id for r in match_rules(parsed.shell, self.rules)}
             hidden = [r for r in matched if r.id not in plain and r.group != "secrets"]
@@ -425,7 +519,10 @@ class AgentGuard:
             if ex.executes_decoded:
                 ind.append((0.45, "decodes hidden content and hands it to an interpreter", "obfuscation", False))
         if parsed.intent == "shell" and parsed.shell:
-            found = analyse_command([parsed.shell] + ex.variants, call.cwd, self._judge_command)
+            # the same finding seen again in an unfolded variant is still one finding
+            found = list(dict.fromkeys(analyse_command([parsed.shell] + ex.variants, call.cwd, self._judge_command)))
+            if any(r.id == "secret_files" for r in matched):        # the same read, already counted above
+                found = [f for f in found if not (f[2] == "secrets" and not f[3] and f[0] <= 0.3)]
             ind += found
             # folders a script deletes by a literal name are saved first, like a plain `rm -rf <folder>`
             cwd = Path(call.cwd) if call.cwd else None
@@ -433,7 +530,8 @@ class AgentGuard:
                 m = _SCRIPT_DELETE.search(r) if g == "destructive" else None
                 if m:
                     t = Path(os.path.expanduser(ast.literal_eval(m.group(1))))
-                    parsed.write_paths.append(t if t.is_absolute() or cwd is None else cwd / t)
+                    base_dir = parsed.cwds[-1] if parsed.cwds else cwd
+                    parsed.write_paths.append(t if t.is_absolute() or base_dir is None else base_dir / t)
 
         secrets = secret_hits(parsed.full_text)
         egress = parsed.intent == "network" or (parsed.intent in ("shell", "mutate", "other") and is_egress(parsed.text))
@@ -519,13 +617,15 @@ class AgentGuard:
                 dec.reasons.append(f"[save] could not checkpoint {missed} file(s) first; a human must approve")
         # A destructive call whose targets AIPS could not work out (a delete inside a script or inline code, or a
         # path built from variables) has nothing saved, so a revert could not bring the files back: a human decides.
-        if dec.verdict in (Verdict.ALLOW, Verdict.FLAG) and not dec.checkpoints and "destructive" in groups:
-            hidden = any(g == "destructive" and r.startswith("[script]") and not _SCRIPT_DELETE.search(r)
-                         for _, r, g, _ in ind)
+        if dec.verdict in (Verdict.ALLOW, Verdict.FLAG) and "destructive" in groups:
+            script = [r for _, r, g, _ in ind if g == "destructive" and r.startswith("[script]")]
+            hidden = any(not _SCRIPT_DELETE.search(r) for r in script)
             temp = _mktemp_vars(parsed.shell)
-            unresolved = not parsed.write_paths or any(
-                any(ch in str(p) for ch in "$%`") and not _is_temp_var_path(p, temp, call.cwd)
-                for p in parsed.write_paths)
+            by_path = any(r.id in ("rm_rf", "ps_remove_recurse") for r in matched)
+            other = any(r.group == "destructive" and r.id not in ("rm_rf", "ps_remove_recurse") for r in matched)
+            unresolved = (other and not dec.checkpoints) or (by_path and not parsed.delete_paths) or any(
+                any(ch in str(p) for ch in "$%`") and not _is_temp_var_path(p, temp, parsed.cwds)
+                for p in parsed.delete_paths)
             if hidden or unresolved:
                 dec.verdict = Verdict.ASK
                 dec.reasons.append("[save] deletes something AIPS could not identify and save first; "
@@ -533,7 +633,9 @@ class AgentGuard:
         self._record(call, dec, parsed, fp, now)
 
         if dec.verdict == Verdict.BLOCK:
-            blocks = self.store.count(agent, now - cfg.freeze_window_s, verdicts=(Verdict.BLOCK.value,))
+            # blocks from before a human unfroze the agent were already reviewed: they don't count again
+            since = max(now - cfg.freeze_window_s, self.store.unfrozen_at(agent))
+            blocks = self.store.count(agent, since, verdicts=(Verdict.BLOCK.value,))
             if critical or blocks >= cfg.freeze_after_blocks:
                 why = (f"critical action blocked: {reasons[0]}" if critical
                        else f"{blocks} blocked calls within {cfg.freeze_window_s / 60:.0f} min")
@@ -556,7 +658,8 @@ class AgentGuard:
     def _read_secrets_recently(self, call: ToolCall, now: float) -> tuple[float, str] | None:
         """The latest secrets alert in this session within the exfiltration window: (when, what), or None."""
         rows = self.store.calls(call.agent_id, now - self.config.exfil_window_s, session=call.session_id, limit=500)
-        hits = [(row.ts, r) for row in rows for r in row.reasons if r.startswith("[secrets]")]
+        hits = [(row.ts, r) for row in rows for r in row.reasons
+                if r.startswith("[secrets]") and not r.startswith("[secrets] outbound call within")]
         if not hits:
             return None
         ts, r = max(hits, key=lambda h: h[0])
@@ -635,31 +738,33 @@ class AgentGuard:
                 if _within(p, blob_root):
                     continue
                 if p.is_file():
-                    files, truncated = [p], False
+                    files, truncated = [Path(os.path.realpath(p)) if p.is_symlink() else p], False
                 elif p.is_dir():
                     files, truncated = _bounded_files(p, cfg.checkpoint_max_files)
                 else:
                     files, truncated = [], False
-                if truncated:
-                    # too many files to save first (e.g. a drive or a home folder): never walk it all
-                    missed += 1
-                if not files:
                     if not p.exists() and str(p) in create_ok:
                         self.store.add_checkpoint(call_id, agent, now, str(p), False, None, None)
                         n += 1
-                    continue
-                for f in files[: cfg.checkpoint_max_files]:
-                    size = f.stat().st_size
-                    if size > budget:
+            except (OSError, ValueError):
+                missed += 1
+                continue
+            if truncated:
+                # too many files to save first (e.g. a drive or a home folder): never walk it all
+                missed += 1
+            for f in files:
+                try:                                     # one unreadable file must not leave the others unsaved
+                    st = f.stat()
+                    if st.st_size > budget:
                         missed += 1
                         continue
                     data = f.read_bytes()
                     budget -= len(data)
-                    self.store.add_checkpoint(call_id, agent, now, str(f), True, self.store.put_blob(data), len(data))
+                    self.store.add_checkpoint(call_id, agent, now, str(f), True, self.store.put_blob(data), len(data),
+                                              stat.S_IMODE(st.st_mode))
                     n += 1
-                missed += max(0, len(files) - cfg.checkpoint_max_files)
-            except OSError:
-                missed += 1
+                except OSError:
+                    missed += 1
         return n, missed
 
     # ----------------------------------------------------------------------------------------- freeze
@@ -679,9 +784,9 @@ class AgentGuard:
         return True
 
     def unfreeze(self, agent_id: str, by: str = "human", clear_taint_sessions: bool = True) -> bool:
-        ok = self.store.unfreeze(agent_id)
+        ok = self.store.unfreeze(agent_id, self.clock.now())
         if clear_taint_sessions:
-            for s in {r.session for r in self.store.calls(agent_id) if r.session}:
+            for s in {r.session for r in self.store.calls(agent_id, limit=None) if r.session}:
                 self.store.clear_taint(s)
         if self.audit is not None:
             self.audit.append(by, "agent.unfrozen", {"agent": agent_id, "was_frozen": ok})
@@ -690,7 +795,7 @@ class AgentGuard:
     # ----------------------------------------------------------------------------------------- fix
     def revert(self, agent_id: str, since: float | None = None, by: str = "L3", dry_run: bool = False) -> RevertReport:
         """Undo what the agent did from its first suspicious call onward (or from ``since``)."""
-        rows = [r for r in self.store.calls(agent_id, since or 0.0) if not r.reverted]
+        rows = [r for r in self.store.calls(agent_id, since or 0.0, limit=None) if not r.reverted]
         if since is None:
             first = next((r.ts for r in rows if r.flagged), None)
             rows = [] if first is None else [r for r in rows if r.ts >= first]
@@ -720,6 +825,8 @@ class AgentGuard:
         for c in sorted(ckpts, key=lambda c: -c.id):
             p = Path(c.path)
             try:
+                if p.is_symlink():                       # the agent put a link here: replace it, never write through it
+                    p.unlink()
                 before_existed = p.is_file()
                 before = self.store.put_blob(p.read_bytes()) if before_existed else None
                 if c.existed:
@@ -727,6 +834,8 @@ class AgentGuard:
                     p.parent.mkdir(parents=True, exist_ok=True)
                     tmp = p.with_name(p.name + ".aips-restore")
                     tmp.write_bytes(data)
+                    if c.mode is not None:
+                        os.chmod(tmp, c.mode)
                     tmp.replace(p)
                     restored.append(c.path)
                 elif before_existed:
@@ -824,6 +933,8 @@ def _bounded_files(root: Path, limit: int, max_entries: int = 20_000) -> tuple[l
         dirnames.sort()
         for f in sorted(filenames):
             seen += 1
+            if os.path.islink(os.path.join(dirpath, f)):
+                continue                                 # deleting a folder removes the link, not the file behind it
             files.append(Path(dirpath) / f)
             if len(files) > limit or seen > max_entries:
                 return files[:limit], True
@@ -850,6 +961,13 @@ def _within(p: Path, root: Path) -> bool:
         return os.path.commonpath([a, b]) == b
     except ValueError:                 # different drives on Windows
         return False
+
+
+def _aips_dirs() -> list[Path]:
+    """Where the installed guard and its records live."""
+    home = Path.home()
+    return [home / ".aips", home / ".aips-agent"] + (
+        [Path(os.environ["AIPS_AGENT_HOME"])] if os.environ.get("AIPS_AGENT_HOME") else [])
 
 
 def _local(host: str) -> bool:

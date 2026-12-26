@@ -14,6 +14,7 @@ the bundled fixtures (``aips/data``).
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import time
 import urllib.parse
@@ -159,6 +160,8 @@ class NVDCollector:
 def parse_kev(doc: dict[str, Any]) -> list[Advisory]:
     out = []
     for v in doc.get("vulnerabilities", []):
+        if not v.get("cveID"):
+            continue
         out.append(Advisory(
             id=v["cveID"], source="cisa-kev", title=v.get("vulnerabilityName", v["cveID"]),
             summary=v.get("shortDescription", ""), published=v.get("dateAdded", ""),
@@ -228,6 +231,7 @@ class OSVCollector:
 
     def __init__(self, fetcher: HttpFetcher):
         self.fetcher = fetcher
+        self.errors: dict[str, str] = {}
 
     def query_inventory(self, inventory: Inventory) -> list[Advisory]:
         out: list[Advisory] = []
@@ -239,7 +243,10 @@ class OSVCollector:
                 seen.add((sw.name, sw.ecosystem, sw.version))
                 body = json.dumps({"package": {"name": sw.name, "ecosystem": sw.ecosystem},
                                    "version": sw.version}).encode()
-                out.extend(parse_osv(json.loads(self.fetcher.fetch(OSV_URL, data=body))))
+                try:
+                    out.extend(parse_osv(json.loads(self.fetcher.fetch(OSV_URL, data=body))))
+                except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
+                    self.errors[f"osv:{sw.name}"] = str(exc)
         return out
 
 
@@ -256,7 +263,7 @@ def _strip_html(s: str) -> str:
 def parse_feed(xml_bytes: bytes, source: str = "postmortem") -> list[IncidentReport]:
     if len(xml_bytes) > MAX_BYTES:
         raise ValueError("feed too large")
-    head = xml_bytes.upper()
+    head = xml_bytes.replace(b"\0", b"").upper()                        # also when written as UTF-16
     if b"<!ENTITY" in head or b"<!DOCTYPE" in head:                   # anywhere, not only near the start
         raise ValueError("feeds with a DOCTYPE or XML entities are rejected")
     root = ET.fromstring(xml_bytes)
@@ -283,11 +290,15 @@ class FeedCollector:
 
     def __init__(self, fetcher: HttpFetcher, urls: Iterable[str], source: str = "postmortem"):
         self.fetcher, self.urls, self.kind = fetcher, list(urls), source
+        self.errors: dict[str, str] = {}
 
     def fetch(self) -> list[IncidentReport]:
         out = []
         for u in self.urls:
-            out.extend(parse_feed(self.fetcher.fetch(u), self.kind))
+            try:
+                out.extend(parse_feed(self.fetcher.fetch(u), self.kind))
+            except (OSError, ValueError, ET.ParseError, http.client.HTTPException) as exc:
+                self.errors[u] = str(exc)                                # the other feeds still count
         return out
 
 

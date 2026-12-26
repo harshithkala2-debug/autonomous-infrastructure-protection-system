@@ -20,6 +20,7 @@ Adapters provided:
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import re
@@ -33,7 +34,8 @@ from ..core.models import ActionRequest, ActionResult
 
 log = logging.getLogger("aips.executor")
 
-_SAFE_ARG = re.compile(r"^[A-Za-z0-9_.:@/=+,-]{1,256}$")
+_SAFE_ARG = re.compile(r"[A-Za-z0-9_.:@/=+,-]{1,256}")
+MAX_OUTBOX = 2000
 
 
 class InfrastructureAdapter:
@@ -105,8 +107,8 @@ class CommandAdapter(InfrastructureAdapter):
                 if key not in values:
                     raise ValueError(f"template placeholder '{key}' has no value")
                 val = str(values[key])
-                if not _SAFE_ARG.match(val):
-                    raise ValueError(f"unsafe value for '{key}': {val!r}")
+                if not _SAFE_ARG.fullmatch(val) or (m.start() == 0 and val.startswith("-")):
+                    raise ValueError(f"unsafe value for '{key}': {val!r}")       # no smuggled options either
                 return val
             out.append(re.sub(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}", sub, part))
         return out
@@ -114,7 +116,8 @@ class CommandAdapter(InfrastructureAdapter):
     def _run(self, req_id: str, kind: str, target: str, argv: list[str], timeout: float) -> ActionResult:
         t0 = time.time()
         try:
-            cp = self.runner(argv, capture_output=True, text=True, timeout=timeout, check=False, shell=False)
+            cp = self.runner(argv, capture_output=True, text=True, errors="replace", timeout=timeout, check=False,
+                             shell=False)
             ok = cp.returncode == 0
             detail = (cp.stdout or cp.stderr or "").strip()[-500:]
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -128,11 +131,12 @@ class CommandAdapter(InfrastructureAdapter):
         values = {"target": req.target, **{k: v for k, v in req.params.items() if not isinstance(v, (list, dict))}}
         try:
             argv = self.render(tpl.argv, values)
+            undo = self.render(tpl.rollback_argv, values) if tpl.rollback_argv else None     # before changing anything
         except ValueError as exc:
             return ActionResult(req.id, req.kind, req.target, False, f"refused: {exc}")
         res = self._run(req.id, req.kind, req.target, argv, tpl.timeout_s)
-        if res.success and tpl.rollback_argv:
-            res.rollback = {"argv": self.render(tpl.rollback_argv, values), "timeout": tpl.timeout_s}
+        if res.success and undo:
+            res.rollback = {"argv": undo, "timeout": tpl.timeout_s}
         return res
 
     def rollback(self, result: ActionResult) -> ActionResult:
@@ -153,17 +157,19 @@ class Notifier:
     def send(self, subject: str, body: str, severity: str = "info", data: dict | None = None) -> bool:
         msg = {"subject": subject, "body": body, "severity": severity, "data": data or {}, "ts": time.time()}
         self.outbox.append(msg)
+        del self.outbox[:-MAX_OUTBOX]
         log.warning("NOTIFY [%s] %s - %s", severity, subject, body)
         ok = True
         for url in self.webhooks:
             if not url.startswith("https://"):
+                log.error("webhook skipped: only https:// addresses are allowed")
                 ok = False
                 continue
             try:
-                req = urllib.request.Request(url, data=json.dumps(msg).encode(),
+                req = urllib.request.Request(url, data=json.dumps(msg, default=str).encode(),
                                              headers={"Content-Type": "application/json"})
                 urllib.request.urlopen(req, timeout=self.timeout).close()  # noqa: S310 - https enforced
-            except OSError as exc:
+            except (OSError, ValueError, http.client.HTTPException) as exc:
                 log.error("webhook delivery failed: %s", exc)
                 ok = False
         return ok

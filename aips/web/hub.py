@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 import ssl
 import threading
 import time
@@ -31,7 +32,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..agents.sandbox import SandboxResult
-from ..backup.store import IntegrityError
+from ..backup.store import IntegrityError, atomic_write
 from ..core.audit import AuditLedger
 from ..core.models import Category, Evidence, Finding, Severity
 from ..ml.isolation import IsolationForest
@@ -42,6 +43,11 @@ from .trust import TrustDomain, TrustError
 log = logging.getLogger("aips.web")
 METRICS = ("cpu", "memory", "processes", "jobs_running", "errors", "net_kbps")
 MAX_BODY = 64 * 1024 * 1024
+MAX_FINDINGS = 5000
+MAX_PENDING_APPROVALS = 200
+KEEP_DONE_S = 3600.0               # finished jobs stay visible this long
+QUEUED_MAX_S = 86400.0             # a job nobody could take in a day has failed
+PROXY_HEADERS = {"x-forwarded-for", "x-forwarded-host", "forwarded", "via", "x-real-ip"}
 
 
 @dataclass
@@ -55,6 +61,7 @@ class NodeInfo:
     running: int = 0
     anomaly: float = 0.0
     quarantined: str = ""
+    reported: set[str] | None = None         # out-of-range metrics already reported in this anomaly episode
 
 
 @dataclass
@@ -71,6 +78,9 @@ class Job:
     result: Any = None
     target: str = ""               # a specific node (replicate / fetch), or "" for any
     exclude: set[str] = field(default_factory=set)
+    holders: set[str] = field(default_factory=set)      # every node that was ever given this job
+    leased_at: float = 0.0
+    finished: float = 0.0
     done: threading.Event = field(default_factory=threading.Event)
 
 
@@ -93,7 +103,8 @@ class WebHub:
         self.anomaly_threshold = anomaly_threshold
         self.nodes: dict[str, NodeInfo] = {}
         self.jobs: dict[str, Job] = {}
-        self.replicas: dict[str, set[str]] = defaultdict(set)        # digest -> nodes that confirmed a copy
+        self._replica_path = self.state / "replicas.json"
+        self.replicas: dict[str, set[str]] = self._load_replicas()   # digest -> nodes that confirmed a copy
         self.approvals: dict[str, dict[str, Any]] = {}
         self.findings: list[Finding] = []
         self.rejections: dict[str, deque] = defaultdict(lambda: deque(maxlen=100))
@@ -102,6 +113,26 @@ class WebHub:
         self._forest: IsolationForest | None = None
         self._forest_n = 0
         self._ranges: list[tuple[float, float]] = []
+        self._storage_check: tuple[float, dict[str, Any]] | None = None
+
+    def _load_replicas(self) -> dict[str, set[str]]:
+        """Who holds which copy must survive a restart, or nothing could be repaired afterwards. The file needs no
+        protection of its own: whatever a node returns is checked against the content hash."""
+        out: dict[str, set[str]] = defaultdict(set)
+        try:
+            for digest, nodes in json.loads(self._replica_path.read_text(encoding="utf-8")).items():
+                out[str(digest)] = {str(n) for n in nodes}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            log.warning("replica list is unreadable (%s); starting with an empty one", exc)
+        return out
+
+    def _save_replicas(self) -> None:
+        try:
+            atomic_write(self._replica_path, json.dumps({k: sorted(v) for k, v in self.replicas.items() if v}).encode())
+        except OSError as exc:
+            log.error("replica list could not be saved: %s", exc)
 
     # ===================================================================================== findings
     def _finding(self, signal: str, severity: Severity, title: str, asset: str, detail: dict[str, Any],
@@ -111,6 +142,7 @@ class WebHub:
                     title=title, description=json.dumps(detail, default=str)[:1500], created_at=now, signal=signal,
                     tags={"key": asset}, evidence=[Evidence("web", "web.hub", detail, now)])
         self.findings.append(f)
+        del self.findings[:-MAX_FINDINGS]
         self.audit.append("web.hub", f"finding.{signal}", {"asset": asset, "title": title, **detail})
         if self.on_finding:
             self.on_finding(f)
@@ -118,6 +150,8 @@ class WebHub:
 
     def _reject(self, ip: str, code: str, path: str, node: str | None) -> None:
         now = self.clock()
+        if len(self.rejections) > 10_000 and ip not in self.rejections:
+            self.rejections.pop(next(iter(self.rejections)))
         q = self.rejections[ip]
         q.append(now)
         self.counters[f"rejected_{code}"] += 1
@@ -143,6 +177,7 @@ class WebHub:
                     self._requeue(job, f"node {node} quarantined")
             for holders in self.replicas.values():
                 holders.discard(node)
+            self._save_replicas()
         self._finding("web_node_quarantined", Severity.HIGH, f"node {node} quarantined: {reason}", f"web:{node}",
                       {"node": node, "reason": reason})
 
@@ -152,12 +187,26 @@ class WebHub:
         with self._lock:
             info = self.nodes.get(node) or NodeInfo(node, roles)
             info.roles, info.last_seen, info.addr = roles, now, addr
-            info.metrics = {k: float(metrics.get(k, 0.0)) for k in METRICS}
+            values = {k: float(metrics.get(k, 0.0)) for k in METRICS}
+            if not all(math.isfinite(v) for v in values.values()):
+                raise ValueError("metrics must be finite numbers")
+            info.metrics = values
             vec = [info.metrics[k] for k in METRICS]
             info.history.append(vec)
             self.nodes[node] = info
             self._score(info, vec)
+            for job in self.jobs.values():           # alive and still working: it keeps the job, up to the job's limit
+                if job.status == "leased" and job.node == node and now - job.leased_at < self._run_limit(job):
+                    job.lease_until = max(job.lease_until, now + self.lease_s)
         return {"ok": True, "time": now}
+
+    def _run_limit(self, job: Job) -> float:
+        limits = job.payload.get("limits")
+        try:
+            t = float((limits or {}).get("timeout_s", 60.0)) if job.type == "sandbox" else 0.0
+        except (TypeError, ValueError, AttributeError):
+            t = 60.0
+        return self.lease_s + (min(t, 3600.0) if t > 0 else 0.0)
 
     def _score(self, info: NodeInfo, vec: list[float]) -> None:
         pool = [v for n in self.nodes.values() for v in list(n.history)[:-1]] if len(info.history) > 1 else []
@@ -176,7 +225,11 @@ class WebHub:
         if len(far) >= 2:
             score = max(score, 0.8)
         info.anomaly = score
-        if info.anomaly >= self.anomaly_threshold:
+        if score < self.anomaly_threshold:
+            info.reported = None
+        elif info.reported is None or set(far) - info.reported:
+            # once per episode and again when it gets worse, not on every heartbeat
+            info.reported = set(far) | (info.reported or set())
             self._finding("web_node_anomaly", Severity.MEDIUM,
                           f"node {info.node} telemetry is unusual (score {info.anomaly:.2f})",
                           f"web:{info.node}", {"node": info.node, "score": info.anomaly, "metrics": info.metrics,
@@ -192,16 +245,30 @@ class WebHub:
                 if job.status == "leased" and now > job.lease_until:
                     self._requeue(job, f"lease expired on {job.node}")
                     moved += 1
+                elif job.status == "queued" and now - job.created > QUEUED_MAX_S:
+                    self._finish(job, "failed", {"error": "no node took this job"})
+            for jid in [j.id for j in self.jobs.values() if j.finished and now - j.finished > KEEP_DONE_S]:
+                del self.jobs[jid]
             offline = [n.node for n in self.nodes.values() if now - n.last_seen > self.offline_s]
         return {"requeued": moved, "offline": offline}
 
     def _requeue(self, job: Job, why: str) -> None:
         self.audit.append("web.hub", "job.requeued", {"job": job.id, "from": job.node, "why": why})
+        self._release(job)
         job.exclude.add(job.node)
         job.status, job.node, job.lease_until = "queued", "", 0.0
         if job.attempts >= 3:
-            job.status, job.result = "failed", {"error": f"gave up after {job.attempts} attempts ({why})"}
-            job.done.set()
+            self._finish(job, "failed", {"error": f"gave up after {job.attempts} attempts ({why})"})
+
+    def _release(self, job: Job) -> None:
+        info = self.nodes.get(job.node)
+        if info is not None and job.status == "leased":
+            info.running = max(0, info.running - 1)
+
+    def _finish(self, job: Job, status: str, result: Any) -> None:
+        job.status, job.result, job.finished = status, result, self.clock()
+        job.payload = {k: v for k, v in job.payload.items() if k not in ("files", "data")}     # can be megabytes
+        job.done.set()
 
     def online(self, role: str) -> list[NodeInfo]:
         now = self.clock()
@@ -222,16 +289,21 @@ class WebHub:
             info = self.nodes.get(node)
             roles = set(self.domain.roles(node))
             for job in sorted(self.jobs.values(), key=lambda j: j.created):
-                if job.status != "queued" or job.role not in roles or node in job.exclude:
+                if job.status != "queued" or job.role not in roles:
                     continue
                 if job.target and job.target != node:
                     continue
+                if node in job.exclude and not job.target and any(n.node not in job.exclude
+                                                                  for n in self.online(job.role)):
+                    continue                         # it lost this job before; others can take it
                 if job.type == "sandbox" and info is not None:
                     # least-loaded routing: leave the job for an idler sandbox node if there is one
                     idler = [n for n in self.online("sandbox") if n.running < info.running and n.node not in job.exclude]
                     if idler:
                         continue
                 job.status, job.node, job.lease_until = "leased", node, now + self.lease_s
+                job.leased_at = now
+                job.holders.add(node)
                 job.attempts += 1
                 if info is not None:
                     info.running += 1
@@ -241,29 +313,35 @@ class WebHub:
     def complete(self, node: str, job_id: str, result: Any) -> dict[str, Any]:
         with self._lock:
             job = self.jobs.get(job_id)
-            if job is None or job.status != "leased" or job.node != node:
-                held_by = job.node if job else ""
+            if job is None or node in job.holders and (job.status != "leased" or job.node != node):
+                # finished too late, or for a job from before a hub restart: not used, but no reason for suspicion
+                self.audit.append("web.hub", "job.late_result", {"job": job_id[:64], "node": node})
+                return {"ok": False, "ignored": True}
+            if job.node != node:
+                held_by = job.node
                 self.audit.append("web.hub", "job.forged_result", {"job": job_id, "node": node, "held_by": held_by})
                 bad = True
             else:
                 bad = False
-                info = self.nodes.get(node)
-                if info is not None:
-                    info.running = max(0, info.running - 1)
+                self._release(job)
+                if job.type == "replicate" and isinstance(result, dict) and result.get("stored") \
+                        and result.get("digest") == job.payload["digest"]:
+                    self.replicas[job.payload["digest"]].add(node)
+                    self._save_replicas()
+                self.audit.append("web.hub", "job.done", {"job": job.id, "type": job.type, "node": node})
+                self._finish(job, "done", result)
         if bad:
             self.quarantine(node, f"sent a result for job {job_id} it was not assigned (forged result)")
             return {"ok": False}
-        if job.type == "replicate" and isinstance(result, dict) and result.get("stored"):
-            if result.get("digest") == job.payload["digest"]:
-                self.replicas[job.payload["digest"]].add(node)
-        job.status, job.result = "done", result
-        self.audit.append("web.hub", "job.done", {"job": job.id, "type": job.type, "node": node})
-        job.done.set()
         return {"ok": True}
 
     def wait(self, job: Job, timeout: float) -> Any:
         if not job.done.wait(timeout):
-            raise TimeoutError(f"job {job.id} did not finish in {timeout:.0f}s")
+            with self._lock:
+                if not job.done.is_set():            # nobody is waiting any more: do not run it later
+                    self._release(job)
+                    self._finish(job, "failed", {"error": "the caller stopped waiting"})
+                    raise TimeoutError(f"job {job.id} did not finish in {timeout:.0f}s")
         if job.status == "failed":
             raise RuntimeError(job.result.get("error", "job failed"))
         return job.result
@@ -329,6 +407,11 @@ class WebHub:
     def request_approval(self, kind: str, action: str, payload: dict[str, Any] | None = None) -> str:
         rid = uuid.uuid4().hex[:12]
         with self._lock:
+            if sum(1 for a in self.approvals.values() if a["status"] == "pending") >= MAX_PENDING_APPROVALS:
+                raise RuntimeError("too many approval requests are waiting")
+            decided = [k for k, a in self.approvals.items() if a["status"] != "pending"]
+            for k in decided[:-MAX_PENDING_APPROVALS]:
+                del self.approvals[k]
             self.approvals[rid] = {"id": rid, "kind": kind, "action": action, "payload": payload or {},
                                    "created": self.clock(), "status": "pending"}
         self.audit.append("web.hub", "approval.requested", {"id": rid, "kind": kind, "action": action})
@@ -345,7 +428,10 @@ class WebHub:
             self._finding("web_fake_approval", Severity.HIGH, f"invalid approval for {req['kind']} was refused",
                           "web:approvals", {"id": request_id, "kind": req["kind"], "why": str(exc)})
             raise
-        req["status"] = "approved"
+        with self._lock:
+            if req["status"] != "pending":           # two approvals at the same moment: the action runs once
+                raise ApprovalError("no such pending request")
+            req["status"] = "approved"
         out = self._execute(req)
         self.audit.append("human", "approval.granted", {"id": request_id, "kind": req["kind"], "result": out})
         return out
@@ -369,7 +455,9 @@ class WebHub:
         return {"error": f"unknown approval kind {kind}"}
 
     # ===================================================================================== status
-    def status(self) -> dict[str, Any]:
+    def status(self, cached: bool = False) -> dict[str, Any]:
+        """``cached`` (used for requests from nodes) re-checks the storage and the audit log once a minute at most:
+        a full check reads every stored object."""
         now = self.clock()
         with self._lock:
             nodes = [{"node": n.node, "roles": n.roles, "online": now - n.last_seen <= self.offline_s,
@@ -378,8 +466,10 @@ class WebHub:
             jobs: dict[str, int] = defaultdict(int)
             for j in self.jobs.values():
                 jobs[j.status] += 1
-        ok, _, why = self.audit.verify()
-        return {"domain": self.domain.domain, "nodes": nodes, "jobs": dict(jobs), "storage": self.store.verify(),
+        ok, _, why = self.audit.verify_cached() if cached else self.audit.verify()
+        if not cached or self._storage_check is None or time.monotonic() - self._storage_check[0] > 60:
+            self._storage_check = (time.monotonic(), self.store.verify())
+        return {"domain": self.domain.domain, "nodes": nodes, "jobs": dict(jobs), "storage": self._storage_check[1],
                 "human_unlocked": self.human.unlocked, "audit": why if ok else f"BROKEN: {why}",
                 "findings": len(self.findings), "counters": dict(self.counters),
                 "pending_approvals": [a for a in self.approvals.values() if a["status"] == "pending"]}
@@ -388,11 +478,15 @@ class WebHub:
     def handle(self, method: str, path: str, body: bytes, headers: dict[str, str], ip: str) -> tuple[int, Any, str]:
         """Return (status, payload, node). ``node`` is "" for unauthenticated (human) routes."""
         if path in ("/web/approve", "/web/approvals"):
-            if ip not in ("127.0.0.1", "::1"):
+            # behind a proxy on this machine every request would look local
+            if ip not in ("127.0.0.1", "::1") or PROXY_HEADERS & {k.lower() for k in headers}:
                 return 403, {"error": "approvals are accepted on the hub machine only"}, ""
             if path == "/web/approvals":
                 return 200, [a for a in self.approvals.values() if a["status"] == "pending"], ""
-            b = json.loads(body or b"{}")
+            try:
+                b = _json_object(body)
+            except ValueError as exc:
+                return 400, {"error": str(exc)}, ""
             try:
                 return 200, self.approve(str(b.get("request_id")), str(b.get("token"))), ""
             except ApprovalError as exc:
@@ -404,7 +498,10 @@ class WebHub:
             self._reject(ip, exc.code, path, claimed)
             return 401, {"error": exc.code}, ""
         node = m.node
-        b = json.loads(body or b"{}")
+        try:
+            b = _json_object(body)
+        except ValueError as exc:
+            return 400, {"error": str(exc)}, node
         roles = set(m.roles)
 
         def need(role: str) -> None:
@@ -419,7 +516,7 @@ class WebHub:
             if path == "/web/result":
                 return 200, self.complete(node, str(b.get("job_id")), b.get("result")), node
             if path == "/web/status":
-                return 200, self.status(), node
+                return 200, self.status(cached=True), node
             if path == "/web/storage/put":
                 need("client")
                 return 200, self.storage_put(str(b["name"]), base64.b64decode(b["data"]), node), node
@@ -430,8 +527,11 @@ class WebHub:
             if path == "/web/sandbox/run":
                 need("client")
                 files = {k: base64.b64decode(v) for k, v in b.get("files", {}).items()}
-                res = self.remote_sandbox({"command": b["command"], "files": files, "limits": b.get("limits", {}),
-                                           "agent": node}, timeout=float(b.get("timeout", 300)))
+                timeout, limits = float(b.get("timeout", 300)), b.get("limits") or {}
+                if not isinstance(b["command"], str) or not isinstance(limits, dict) or not 0 < timeout <= 86400:
+                    raise ValueError("bad command, limits or timeout")
+                res = self.remote_sandbox({"command": b["command"], "files": files, "limits": limits,
+                                           "agent": node}, timeout=min(timeout, 3600.0))
                 return 200, res.to_dict(), node
             if path == "/web/approval/request":
                 need("client")
@@ -441,8 +541,21 @@ class WebHub:
         except PermissionError as exc:
             self.audit.append("web.hub", "request.forbidden", {"node": node, "path": path, "why": str(exc)})
             return 403, {"error": str(exc)}, node
-        except (KeyError, ValueError, IntegrityError, TimeoutError, RuntimeError) as exc:
+        except (KeyError, ValueError, TypeError, AttributeError, IntegrityError, TimeoutError, RuntimeError) as exc:
             return 400, {"error": f"{type(exc).__name__}: {exc}"}, node
+        except Exception:  # noqa: BLE001 - e.g. a full disk: answer the node, keep the details in the log
+            log.exception("request %s from %s failed", path, node)
+            return 500, {"error": "internal error"}, node
+
+
+def _json_object(body: bytes) -> dict[str, Any]:
+    try:
+        b = json.loads(body or b"{}")
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("body must be a JSON object") from exc
+    if not isinstance(b, dict):
+        raise ValueError("body must be a JSON object")
+    return b
 
 
 def make_server(hub: WebHub, host: str = "127.0.0.1", port: int = 8443, certfile: str | None = None,
@@ -450,12 +563,17 @@ def make_server(hub: WebHub, host: str = "127.0.0.1", port: int = 8443, certfile
     class Handler(BaseHTTPRequestHandler):
         server_version = "AIPS-web"
         sys_version = ""
+        timeout = 60                                 # seconds of silence before a connection is dropped
 
         def log_message(self, fmt: str, *args: Any) -> None:
             log.debug("%s " + fmt, self.client_address[0], *args)
 
         def _do(self, method: str) -> None:
-            n = int(self.headers.get("Content-Length") or 0)
+            length = self.headers.get("Content-Length") or "0"
+            if not (length.isascii() and length.isdigit()):
+                self.send_error(400)
+                return
+            n = int(length[:20])
             if n > MAX_BODY:
                 self.send_error(413)
                 return
@@ -484,7 +602,8 @@ def make_server(hub: WebHub, host: str = "127.0.0.1", port: int = 8443, certfile
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(certfile, keyfile)
-        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True,
+                                     do_handshake_on_connect=False)   # one silent client must not block the rest
     return srv
 
 

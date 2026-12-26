@@ -131,6 +131,7 @@ class ObjectStore:
         self.root = Path(root)
         self.cipher = cipher
         self.worm = worm
+        self.unreadable: list[str] = []          # manifests the last manifests() call could not read
         (self.root / "objects").mkdir(parents=True, exist_ok=True)
         (self.root / "manifests").mkdir(parents=True, exist_ok=True)
 
@@ -201,9 +202,25 @@ class ObjectStore:
         return Manifest.from_json((self.root / "manifests" / f"{snapshot_id}.json").read_text(encoding="utf-8"))
 
     def manifests(self) -> list[Manifest]:
-        out = [Manifest.from_json(p.read_text(encoding="utf-8"))
-               for p in (self.root / "manifests").glob("*.json")]
+        out, bad = [], []
+        for p in (self.root / "manifests").glob("*.json"):
+            try:
+                out.append(Manifest.from_json(p.read_text(encoding="utf-8")))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                bad.append(p.stem)               # one damaged manifest must not take the healthy ones with it
+        self.unreadable = sorted(bad)
         return sorted(out, key=lambda m: (m.created_at, m.id))
+
+    def collect_garbage(self) -> int:
+        """Delete objects no snapshot uses. Does nothing while a manifest is unreadable: its files would look
+        unused, and deleting them would make the damage permanent."""
+        referenced = {e.sha256 for m in self.manifests() for e in m.files.values()}
+        if self.unreadable:
+            return 0
+        unused = [d for d in self.digests() if d not in referenced]
+        for d in unused:
+            self.delete_object(d)
+        return len(unused)
 
     def delete_manifest(self, snapshot_id: str) -> None:
         p = self.root / "manifests" / f"{snapshot_id}.json"

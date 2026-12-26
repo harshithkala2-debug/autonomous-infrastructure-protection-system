@@ -8,7 +8,6 @@ happens next in plain words. Nothing here changes how AIPS judges anything.
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import sys
@@ -23,7 +22,8 @@ from .agents import claude_code
 Ask = Callable[[str], str]
 Say = Callable[[str], None]
 
-MARK = "aips agent hook"
+MARK = claude_code.MARK
+BAD_SETTINGS = (ValueError, OSError)          # not JSON, not UTF-8, not a settings file, or unreadable
 
 
 def settings_path() -> Path:
@@ -32,10 +32,7 @@ def settings_path() -> Path:
 
 
 def _load(p: Path) -> dict:
-    if not p.exists():
-        return {}
-    text = p.read_text(encoding="utf-8").strip()
-    return json.loads(text) if text else {}
+    return claude_code.read_settings(p)
 
 
 def _backup(p: Path) -> Path | None:
@@ -49,9 +46,9 @@ def _backup(p: Path) -> Path | None:
 def hook_command(p: Path) -> str | None:
     """The AIPS hook command in a settings file, or None if AIPS isn't installed there."""
     for entries in (_load(p).get("hooks") or {}).values():
-        for e in entries or []:
-            for h in (e or {}).get("hooks", []) or []:
-                cmd = str((h or {}).get("command", ""))
+        for e in entries if isinstance(entries, list) else []:
+            for h in (e.get("hooks") if isinstance(e, dict) else None) or []:
+                cmd = str(h.get("command", "")) if isinstance(h, dict) else ""
                 if MARK in cmd:
                     return cmd
     return None
@@ -100,7 +97,7 @@ def start(yes: bool = False, ask: Ask = input, say: Say = print) -> int:
     say("")
     try:
         installed = hook_command(p)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except BAD_SETTINGS:
         say(f"Your Claude Code settings file isn't valid JSON, so AIPS left it alone: {p}")
         say("Fix the file (or move it away) and run `aips start` again.")
         return 1
@@ -119,7 +116,8 @@ def start(yes: bool = False, ask: Ask = input, say: Say = print) -> int:
             say("Nothing was changed.")
             return 1
     backup = _backup(p)
-    claude_code.install(p, python=sys.executable)
+    scope = "global" if installed and "--scope global" in installed else "session"      # keep the user's choice
+    claude_code.install(p, python=sys.executable, scope=scope)
     say(f"[ok] AIPS added to Claude Code's settings ({p})")
     if backup:
         say(f"[ok] Your old settings are saved in {backup.name}")
@@ -146,7 +144,7 @@ def status(say: Say = print) -> int:
     p = settings_path()
     try:
         cmd = hook_command(p)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except BAD_SETTINGS:
         say(f"Claude Code's settings file isn't valid JSON, so AIPS can't read it: {p}")
         return 1
     if not cmd:
@@ -211,7 +209,7 @@ def stop(yes: bool = False, ask: Ask = input, say: Say = print) -> int:
     p = settings_path()
     try:
         installed = hook_command(p)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except BAD_SETTINGS:
         say(f"Claude Code's settings file isn't valid JSON, so AIPS left it alone: {p}")
         return 1
     if not installed:
@@ -225,14 +223,14 @@ def stop(yes: bool = False, ask: Ask = input, say: Say = print) -> int:
     data = _load(p)
     hooks = data.get("hooks") or {}
     for ev in list(hooks):
-        kept = [e for e in hooks[ev] or [] if MARK not in json.dumps(e)]
+        kept = claude_code.without_aips(hooks[ev])
         if kept:
             hooks[ev] = kept
-        else:
+        elif hooks[ev]:
             del hooks[ev]
     if not hooks:
         data.pop("hooks", None)
-    p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    claude_code.write_settings(p, data)
     say("AIPS is off. Restart Claude Code for it to take effect.")
     if backup:
         say(f"Your settings from before are saved in {backup.name}. Turn it back on any time with `aips start`.")

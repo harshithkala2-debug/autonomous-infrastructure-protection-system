@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from functools import total_ordering
 
-_PRE = {"dev": 0, "a": 1, "alpha": 1, "b": 2, "beta": 2, "pre": 3, "preview": 3, "c": 4, "rc": 4}
+_PRE = {"dev": 0, "snapshot": 0, "nightly": 0, "milestone": 2, "a": 1, "alpha": 1, "b": 2, "beta": 2, "pre": 3, "preview": 3, "c": 4, "rc": 4}
 _TOKEN = re.compile(r"\d+|[a-zA-Z]+")
 
 
@@ -41,8 +41,10 @@ class Version:
             return (1,)                         # plain release
         head = suffix[0]
         # pre-release (rc, beta, ...) sorts before the plain release; patch letters / post-releases after
-        kind = 0 if isinstance(head, str) and head in _PRE else 2
-        parts = tuple((1, t, "") if isinstance(t, int) else (0, _PRE.get(t, 99), t) for t in suffix)
+        # 1.0a1 / 1.0rc2 are pre-releases, but a letter alone is a patch: OpenSSL's 1.1.1a is newer than 1.1.1
+        patch = isinstance(head, str) and len(head) == 1 and (len(suffix) == 1 or not isinstance(suffix[1], int))
+        kind = 0 if isinstance(head, str) and head in _PRE and not patch else 2
+        parts = tuple((1, t, "") if isinstance(t, int) else (0, 99 if patch else _PRE.get(t, 99), t) for t in suffix)
         return (kind, parts)
 
     def _cmp_release(self, other: "Version") -> int:

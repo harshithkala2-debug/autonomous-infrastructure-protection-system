@@ -83,9 +83,12 @@ derived key exists only in the hub's memory.
   split a metric that never varied. These become `web_node_anomaly` findings.
 * **Routing.** A sandbox job goes to the least-loaded sandbox node.
 * **Leases and failover.** A job whose node goes silent past its lease moves to another node, never back to the
-  silent one. It gives up after 3 attempts.
+  silent one unless it is the only one left. It gives up after 3 attempts. A node that is still working keeps its
+  job by sending heartbeats, up to the job's time limit, and never runs a job beyond its own limits.
 * **Quarantine.** A node that sends a result for a job it doesn't hold, or a replica with wrong content, is
-  revoked at once (`web_node_quarantined`).
+  revoked at once (`web_node_quarantined`). A result that is merely late, or from before a hub restart, is ignored.
+* **Revoking works at once,** also on a hub that is already running. So does a passphrase reset, which locks
+  approvals until the hub is restarted with the new passphrase.
 * **Audit.** Everything accepted, rejected and decided goes into a tamper-evident ledger (`web-audit.jsonl`).
 * **AIPS integration.** `WebHub(on_finding=aips.ingest_findings)` sends every web finding through the normal
   Level 1 → 2 → 3 hierarchy.

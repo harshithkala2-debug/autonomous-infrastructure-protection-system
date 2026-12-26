@@ -11,7 +11,9 @@
    restart, scale-out and throttle.
 4. **Widen gradually.** Raise the ceiling to MEDIUM for drift restore, port blocking and identity freeze. Keep
    HIGH risk behind approvals with the two-person rule.
-5. **Drills.** Schedule `aips backup drill` and review `aips bench` results after each upgrade.
+5. **Drills.** `aips run` does a restore drill every `drill_interval_s` (7 days by default) and notifies you if it
+   fails; `aips backup drill` does one now. Old snapshots are removed only when you run `aips backup prune`. Review
+   `aips bench` results after each upgrade.
 
 ## Baselines
 
@@ -66,6 +68,16 @@ All endpoints except `/health` require `Authorization: Bearer <token>`.
   (`local_ratelimit`), NGINX (`limit_req`), an API gateway, or queue-consumer concurrency.
 * **Notifications.** HTTPS webhooks in `[notify] webhooks` (Slack, Teams or PagerDuty bridges).
 
+The API answers bad input with 400: text fields must be text, `grant`, `engaged` and `success` must be `true` or
+`false`, `confidence` is 0 to 1, and a key may appear only once.
+
+### What a restart forgets
+
+Incidents, pending approvals, identity freezes and the kill switch live in memory. After restarting `aips run`, check
+`/status` and engage the kill switch or freeze again if you still need it. Learned history, baselines, backups, the
+replication hold, agent freezes and the audit log are on disk. Everyone who holds the API token can act under any
+name: the two-person rule relies on the token staying with people you trust.
+
 ## AIPS web (1.5)
 
 The hub has its own HTTP surface: `POST /web/heartbeat|poll|result|status|storage/put|storage/get|sandbox/run|`
@@ -87,5 +99,7 @@ See [WEB.md](WEB.md).
 | AIPS is doing something unexpected | `POST /killswitch {"engaged":true}`. All autonomy stops; approvals still work. |
 | An incident is `failed` | Automation stopped after bounded attempts and rolled back reversible actions. See its timeline (`GET /incidents/{id}`). |
 | A user was wrongly frozen | The user files `POST /appeals`; a different person reviews it with `grant=true`, optionally amending the boundary. |
+| The mass change was legitimate (a migration, a big rename) | `aips backup resume --accept-changes --config ...`. Without `--accept-changes` replication resumes, but later snapshots are flagged again. |
+| The main copy of the backups is lost | `aips backup restore --from-vault --target DIR --config ...` |
 | Ransomware alert | Vault replication is already held. Approve `host.isolate` and `backup.restore` (two people). The vault is untouched. |
-| Audit verification fails | Treat it as a security incident. The first bad sequence number shows where tampering began. |
+| Audit verification fails | Keep `audit.jsonl` and `audit.jsonl.head` together when you copy or rotate the log: without its head file a log counts as cut short. Otherwise: Treat it as a security incident. The first bad sequence number shows where tampering began. |

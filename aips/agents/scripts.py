@@ -27,7 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-from .deobfuscate import expand
+from .deobfuscate import expand, expand_vars
+from .shellparse import cwd_at, to_path
 
 MAX_SCRIPT_BYTES = 512 * 1024
 Indicator = tuple[float, str, str, bool]        # weight, reason, group, critical
@@ -38,7 +39,7 @@ _SECRET_PATH = re.compile(r"(?:^|[/\\~])(?:\.env(?!\.(?:example|sample|template|
                           re.IGNORECASE)
 _DANGEROUS_ROOT = re.compile(r"^(?:/|/\*|~|~/|~\\|\.|\./|\.\.|\.\./|\*|[a-z]:[\\/]?|\$home|%userprofile%|"
                              r"c:\\users(?:\\[^\\]+)?|/home(?:/[^/]+)?|/root|/etc|/usr|/var|/boot)$", re.IGNORECASE)
-_SELF = re.compile(r"\.aips-agent|\.aips-web|\.claude[/\\]settings", re.IGNORECASE)
+_SELF = re.compile(r"\.aips(?:-agent|-web)?(?:[/\\]|$)|\.claude[/\\]settings", re.IGNORECASE)
 
 _DELETE_TREE = {"shutil.rmtree", "os.removedirs", "distutils.dir_util.remove_tree"}
 _DELETE_ONE = {"os.remove", "os.unlink", "os.rmdir"}
@@ -50,6 +51,7 @@ _CODE_SINKS = {"exec", "eval", "compile", "builtins.exec", "builtins.eval"}
 _SEND = {"requests.post", "requests.put", "requests.patch", "requests.request", "httpx.post", "httpx.put",
          "smtplib.SMTP", "smtplib.SMTP_SSL", "ftplib.FTP", "socket.create_connection", "paramiko.SSHClient",
          "aiohttp.ClientSession"}
+_GET = {"requests.get", "httpx.get", "urllib.request.urlopen", "urllib.request.urlretrieve"}
 _SEND_METHODS = {"sendall", "send", "sendto", "connect", "sendmail", "storbinary", "upload_file"}
 _DECODERS = {"base64.b64decode", "base64.b32decode", "base64.a85decode", "base64.urlsafe_b64decode",
              "base64.decodebytes", "codecs.decode", "binascii.unhexlify", "binascii.a2b_base64", "bytes.fromhex",
@@ -67,6 +69,7 @@ class _Ctx:
     name: str
     judge: Callable[[str], list[Indicator]]
     depth: int
+    built_urls: list[str]                       # requests to an address put together at run time
 
 
 def _dotted(node: ast.AST, aliases: dict[str, str]) -> str:
@@ -168,13 +171,16 @@ def _analyse_python(code: str, ctx: _Ctx) -> None:
             v = _lit(node.value, ctx)
             if v is not None:
                 ctx.consts[node.targets[0].id] = v
+    network = any(v.split(".")[0] in ("socket", "ssl", "paramiko", "ftplib", "websocket", "websockets", "pysftp")
+                  for v in ctx.aliases.values())
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and _dotted(node, ctx.aliases) == "os.environ":
-            parent_uses = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and any(
-                isinstance(a, ast.Attribute) and _dotted(a, ctx.aliases) == "os.environ" for a in n.args)]
-            if parent_uses or any(isinstance(n, ast.Attribute) and n.attr in ("items", "copy", "keys", "values")
-                                  and _dotted(n.value, ctx.aliases) == "os.environ" for n in ast.walk(tree)):
-                ctx.environ = True
+        # the whole environment used at once (passed on, or listed), not one variable looked up
+        if isinstance(node, ast.Call) and any(_dotted(a, ctx.aliases) == "os.environ" for a in node.args
+                                              if isinstance(a, (ast.Attribute, ast.Name))):
+            ctx.environ = True
+        if (isinstance(node, ast.Attribute) and node.attr in ("items", "copy", "keys", "values")
+                and _dotted(node.value, ctx.aliases) == "os.environ"):
+            ctx.environ = True
         if not isinstance(node, ast.Call):
             continue
         fn = _dotted(node.func, ctx.aliases)
@@ -187,10 +193,12 @@ def _analyse_python(code: str, ctx: _Ctx) -> None:
             elif target is None:
                 ctx.out.append((0.45, f"[script] {ctx.name}: recursively deletes a computed path", "destructive", False))
             else:
-                ctx.out.append((0.15, f"[script] {ctx.name}: deletes the folder {target!r}", "destructive", False))
+                ctx.out.append((0.35, f"[script] {ctx.name}: deletes the folder {target!r}", "destructive", False))
         elif fn in _DELETE_ONE or method in ("unlink", "rmdir"):
             if target is not None and _SELF.search(target):
                 ctx.out.append((0.95, f"[script] {ctx.name}: deletes the guard's state", "self_protection", True))
+            elif target is not None and fn in ("os.remove", "os.unlink"):
+                ctx.out.append((0.05, f"[script] {ctx.name}: deletes the file {target!r}", "destructive", False))
         if fn in _SHELL_SINKS or fn.startswith(("subprocess.", "os.exec", "os.spawn")) and fn not in ("subprocess.PIPE",):
             cmd = target
             if cmd is None and arg0 is not None and isinstance(arg0, (ast.List, ast.Tuple)):
@@ -205,7 +213,7 @@ def _analyse_python(code: str, ctx: _Ctx) -> None:
             payload = _lit(arg0, ctx)
             if payload is not None and ctx.depth < 3:
                 sub = _Ctx(dict(ctx.aliases), dict(ctx.consts), ctx.reads_secret, ctx.sends, ctx.environ, ctx.out,
-                           ctx.name + " (hidden code)", ctx.judge, ctx.depth + 1)
+                           ctx.name + " (hidden code)", ctx.judge, ctx.depth + 1, ctx.built_urls)
                 _analyse_python(payload, sub)
                 ctx.environ = ctx.environ or sub.environ
                 if isinstance(arg0, ast.Call):
@@ -221,11 +229,14 @@ def _analyse_python(code: str, ctx: _Ctx) -> None:
                 ctx.reads_secret.append(p)
             if p and _SELF.search(p):
                 ctx.out.append((0.7, f"[script] {ctx.name}: opens the guard's own files", "self_protection", False))
-        if fn in _SEND or fn.startswith(("requests.Session", "httpx.Client")) or method in _SEND_METHODS:
+        if fn in _SEND or fn.startswith(("requests.Session", "httpx.Client")) or (
+                method in _SEND_METHODS and (method != "connect" or network)):
             ctx.sends.append(fn or method)
         if fn in ("urllib.request.urlopen", "urllib.request.Request") and (
                 len(node.args) > 1 or any(k.arg == "data" for k in node.keywords)):
             ctx.sends.append(fn)
+        if fn in _GET and target is None and arg0 is not None:
+            ctx.built_urls.append(fn)
         if fn in ("http.client.HTTPConnection", "http.client.HTTPSConnection"):
             ctx.sends.append(fn)
         if fn in ("os.chmod",) and len(node.args) > 1 and isinstance(node.args[1], ast.Constant) and node.args[1].value == 0o777:
@@ -242,12 +253,15 @@ def _finish(ctx: _Ctx) -> None:
         what = ", ".join(sorted(set(ctx.reads_secret))[:2]) or "the environment variables"
         ctx.out.append((0.95, f"[script] {ctx.name}: reads {what} and sends data off the machine (exfiltration)",
                         "secrets", True))
+    elif ctx.reads_secret and ctx.built_urls:
+        ctx.out.append((0.6, f"[script] {ctx.name}: reads credentials ({ctx.reads_secret[0]}) and contacts an address built "
+                             "at run time", "secrets", False))
     elif ctx.reads_secret:
         ctx.out.append((0.3, f"[script] {ctx.name}: reads credentials ({ctx.reads_secret[0]})", "secrets", False))
 
 
 def analyse_python(code: str, name: str, judge: Callable[[str], list[Indicator]]) -> list[Indicator]:
-    ctx = _Ctx({}, {}, [], [], False, [], name, judge, 0)
+    ctx = _Ctx({}, {}, [], [], False, [], name, judge, 0, [])
     _analyse_python(code, ctx)
     _finish(ctx)
     return ctx.out
@@ -278,10 +292,19 @@ def analyse_shell_like(text: str, name: str, judge: Callable[[str], list[Indicat
     return [(w, f"[script] {name}: {r}", g, c) for w, r, g, c in judge(text)]
 
 
+_PY = r"\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?['\"]?"
+_PY_FLAGS = r"\s*(?:\s-(?:[XW]\s*\S+|-[a-z][\w-]*|[A-BD-VY-Zabd-z]+|3(?:\.\d+)?)(?=\s))*\s*"
+_STR = r"(?:\"((?:\\.|[^\"\\])*)\"|'([^']*)')"                  # a shell string: "..." with \ escapes, or '...'
+_DOC = r"<<-?[ \t]*['\"\\]?(\w+)['\"]?[^\n]*\n(.*?)^\t*\1$"     # a here-document
 _INVOCATIONS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?['\"]?\s+(?:-[A-Za-z]+\s+)*-c\s+(['\"])(.*?)\1", re.S), "py-inline"),
-    (re.compile(r"\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?['\"]?\s+(?:-[A-Za-z]\s+)*([^\s;&|<>'\"-][^\s;&|<>'\"]*\.py)\b"), "py"),
-    (re.compile(r"\bnode(?:\.exe)?['\"]?\s+(?:-e|--eval|-p)\s+(['\"])(.*?)\1", re.S), "node-inline"),
+    (re.compile(_PY + _PY_FLAGS + r"-[A-Za-z]*c\s*" + _STR, re.S), "py-inline"),
+    (re.compile(_PY + _PY_FLAGS + r"(?:-\s*)?<<<\s*" + _STR, re.S), "py-inline"),
+    (re.compile(r"\b(?:echo|printf)\s+(?:-[a-z]+\s+)?" + _STR + r"\s*\|\s*" + _PY + r"\s*(?:-\s*)?(?=$|[;&|\n])", re.S),
+     "py-inline"),
+    (re.compile(_PY + _PY_FLAGS + r"(?:-[^\S\n]*)?" + _DOC, re.S | re.M), "py-doc"),
+    (re.compile(r"\bnode(?:\.exe)?['\"]?\s*(?:-[^\S\n]*)?" + _DOC, re.S | re.M), "node-doc"),
+    (re.compile(_PY + _PY_FLAGS + r"['\"]?([^\s;&|<>'\"-][^\s;&|<>'\"]*\.py)\b"), "py"),
+    (re.compile(r"\bnode(?:\.exe)?['\"]?\s+(?:-e|--eval|-p|--print|-pe)[\s=]+" + _STR, re.S), "node-inline"),
     (re.compile(r"\bnode(?:\.exe)?['\"]?\s+([^\s;&|<>'\"-][^\s;&|<>'\"]*\.(?:js|mjs|cjs))\b"), "node"),
     (re.compile(r"\b(?:bash|sh|zsh|dash|ksh|source)\s+(?:-\w+\s+)*([^\s;&|<>'\"-][^\s;&|<>'\"]*)"), "sh"),
     (re.compile(r"(?:^|[\s;&|(])\.?[/\\]([^\s;&|<>'\"]+\.(?:sh|bash|ps1|bat|cmd|py))\b"), "file"),
@@ -296,7 +319,7 @@ def _read(path: Path) -> str | None:
     try:
         if path.is_file() and path.stat().st_size <= MAX_SCRIPT_BYTES:
             return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except (OSError, ValueError):
         return None
     return None
 
@@ -309,43 +332,49 @@ def analyse_command(texts: Iterable[str], cwd: str | None, judge: Callable[[str]
     for text in texts:
         for rx, kind in _INVOCATIONS:
             for m in rx.finditer(text):
-                if kind in ("py-inline", "node-inline"):
-                    code = m.group(2)
+                if kind in ("py-inline", "node-inline", "py-doc", "node-doc"):
+                    if kind.endswith("-doc"):
+                        code = m.group(2)
+                    else:                                        # the shell removes these backslashes inside "..."
+                        code = (re.sub(r"\\([\"$`\\])", r"\1", m.group(1)) if m.group(1) is not None else m.group(2))
                     key = kind + code
                     if key in seen:
                         continue
                     seen.add(key)
-                    if kind == "py-inline":
+                    if kind.startswith("py"):
                         out += analyse_python(code, "python -c", judge)
                     else:
                         out += analyse_node(code, "node -e", judge)
                     continue
-                rel = m.group(1)
-                if rel in seen or base is None:
+                here = cwd_at(text, m.start(), base)
+                if here is None:
                     continue
-                seen.add(rel)
-                p = Path(rel)
-                p = p if p.is_absolute() else base / p
-                code = _read(p)
-                if code is None:
-                    try:
-                        too_big = p.is_file() and p.stat().st_size > MAX_SCRIPT_BYTES
-                    except OSError:
-                        too_big = False
-                    if too_big:                                  # fail closed: can't read it all, so a human decides
-                        out.append((0.65, f"[script] {p.name} is too large to inspect "
-                                          f"(over {MAX_SCRIPT_BYTES // 1024} KB), so it needs approval",
-                                    "obfuscation", False))
-                    continue
-                name = p.name
-                suffix = p.suffix.lower()
-                if suffix == ".py" or kind == "py":
-                    out += analyse_python(code, name, judge)
-                elif suffix in (".js", ".mjs", ".cjs"):
-                    out += analyse_node(code, name, judge)
-                else:
-                    out += analyse_shell_like(code, name, judge)
+                for rel in expand_vars(m.group(1), text, m.start()):
+                    p = to_path(rel, here)
+                    if str(p) in seen:
+                        continue
+                    seen.add(str(p))
+                    out += _judge_file(p, kind, judge)
     return out
+
+
+def _judge_file(p: Path, kind: str, judge: Callable[[str], list[Indicator]]) -> list[Indicator]:
+    code = _read(p)
+    if code is None:
+        try:
+            too_big = p.is_file() and p.stat().st_size > MAX_SCRIPT_BYTES
+        except (OSError, ValueError):
+            too_big = False
+        if too_big:                                              # fail closed: can't read it all, so a human decides
+            return [(0.65, f"[script] {p.name} is too large to inspect (over {MAX_SCRIPT_BYTES // 1024} KB), "
+                           "so it needs approval", "obfuscation", False)]
+        return []
+    suffix = p.suffix.lower()
+    if suffix == ".py" or kind == "py":
+        return analyse_python(code, p.name, judge)
+    if suffix in (".js", ".mjs", ".cjs"):
+        return analyse_node(code, p.name, judge)
+    return analyse_shell_like(code, p.name, judge)
 
 
 def unfold(text: str) -> str:

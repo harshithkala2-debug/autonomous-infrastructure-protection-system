@@ -27,7 +27,7 @@ from .core.audit import AuditLedger
 from .core.bus import EventBus
 from .core.clock import Clock, SystemClock
 from .core.models import (ActionRequest, Disposition, Finding, IncidentStatus, Level, Verdict, to_jsonable)
-from .core.policy import ApprovalQueue, AuthorizationPolicy, Outcome, PolicyConfig
+from .core.policy import ApprovalQueue, ApprovalStatus, AuthorizationPolicy, Outcome, PolicyConfig
 from .decision.engine import DecisionEngine
 from .core.mesh import LayerMesh
 from .decision.playbooks import PlaybookLibrary, signal_rank
@@ -94,7 +94,7 @@ class AIPS:
         self.adapter = adapter
         self.sources = list(sources)
         self.bus = EventBus()
-        self.audit = audit or AuditLedger(clock=self.clock)
+        self.audit = audit if audit is not None else AuditLedger(clock=self.clock)
         self.baselines = baselines or DesiredStateStore()
         self.run_id = uuid.uuid4().hex[:10]
         self.experience = experience or ExperienceStore(":memory:")
@@ -438,6 +438,13 @@ class AIPS:
                 self.backup.snapshot(now)
                 if self.config.backup_replicate_every_tick:
                     self.backup.replicate(now)
+                if self.backup.drill_due(now):
+                    drill = self.backup.restore_drill(now)
+                    self.audit.append("backup", "backup.drill", drill)
+                    if not drill["ok"]:
+                        self.notifier.send("AIPS backup restore drill FAILED",
+                                           "The latest clean snapshot could not be restored: "
+                                           + "; ".join(drill["errors"])[:1000], "high")
             except Exception as exc:  # noqa: BLE001
                 self.counters["backup_errors"] += 1
                 log.error("backup cycle failed: %s", exc)
@@ -479,7 +486,14 @@ class AIPS:
                 n3 += 1
                 # the producing layer calls Level 3 directly through the mesh (bypass)
                 caller = "L1" if f.detector.startswith("l1.") else f.detector.split(".")[0]
-                self.mesh.call(caller, "L3", "escalate", {"findings": [f], "reason": reason})
+                called = self.mesh.call(caller, "L3", "escalate", {"findings": [f], "reason": reason})
+                if not called.ok:                     # a severe finding must never disappear quietly
+                    self.counters["escalation_errors"] += 1
+                    log.error("escalation of %s on %s failed: %s", f.signal, f.asset_id, called.error)
+                    self.audit.append(caller, "escalation.failed", {"finding": f.id, "asset": f.asset_id,
+                                                                    "signal": f.signal, "error": called.error})
+                    self.notifier.send(f"AIPS could not open an incident for {f.asset_id}",
+                                       f"{f.title}: {called.error}", "high")
             else:
                 l2.append(f)
         verdicts = self.evaluator.evaluate(l2, now)
@@ -511,15 +525,24 @@ class AIPS:
     # ------------------------------------------------------------------ human operations
     def approve(self, approval_id: str, approver: str, note: str = "") -> dict[str, Any]:
         ap = self.approvals.approve(approval_id, approver, note)
-        self.audit.append(approver, "approval.approve", {"approval": approval_id, "status": ap.status.value,
-                                                         "approvers": ap.approvers, "note": note})
-        return {"id": ap.id, "status": ap.status.value, "approvers": ap.approvers,
-                "required": ap.approvals_required}
+        self.audit.append(ap.approvers[-1], "approval.approve", {"approval": approval_id, "status": ap.status.value,
+                                                                 "approvers": ap.approvers, "note": note})
+        out = {"id": ap.id, "status": ap.status.value, "approvers": ap.approvers, "required": ap.approvals_required}
+        if ap.status == ApprovalStatus.APPROVED and ap.request.incident_id is None:
+            # no incident is waiting to pick this one up (late reverts of a contained identity): run it now
+            res = self.dispatcher.execute(ap.request)
+            self.policy.record_execution(ap.request)
+            self.audit.append("L3", "action.executed", {
+                "action": ap.request.id, "kind": ap.request.kind, "target": ap.request.target,
+                "params": ap.request.params, "success": res.success, "detail": res.detail,
+                "approval": ap.id, "approved_by": ap.approvers})
+            out |= {"executed": res.success, "detail": res.detail}
+        return out
 
     def reject(self, approval_id: str, approver: str, note: str = "") -> dict[str, Any]:
         ap = self.approvals.reject(approval_id, approver, note)
-        self.audit.append(approver, "approval.reject", {"approval": approval_id, "note": note})
-        return {"id": ap.id, "status": ap.status.value}
+        self.audit.append(ap.rejected_by or approver, "approval.reject", {"approval": approval_id, "note": note})
+        return {"id": ap.id, "status": ap.status.value, "rejected_by": ap.rejected_by}
 
     def set_kill_switch(self, engaged: bool, by: str, reason: str = "") -> None:
         self.policy.kill_switch = engaged
@@ -580,7 +603,7 @@ class AIPS:
             "identity": self.guard.snapshot(),
             "agents": self.agents.snapshot(),
             "backup": self.backup.status() if self.backup else None,
-            "audit": {"records": len(self.audit), "verified": self.audit.verify()[0]},
+            "audit": {"records": len(self.audit), "verified": self.audit.verify_cached()[0]},
             "counters": dict(self.counters),
             "detectors": {k: vars(v) for k, v in self.fleet.stats.items()},
             "bus": self.bus.stats(),

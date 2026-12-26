@@ -39,6 +39,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import math
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
@@ -57,6 +58,32 @@ class ApiError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(message)
         self.status = status
+
+
+TEXT_FIELDS = {"by", "resolution", "approver", "note", "reason", "identity_id", "action", "resource", "source_ip",
+               "session_id", "asset", "title", "description", "signal", "source", "category", "submitted_by", "reviewer",
+               "allow_action", "allow_resource", "approved_by", "target", "capability", "agent", "tool", "session",
+               "cwd", "call_id"}
+BOOL_FIELDS = {"engaged", "false_positive", "grant", "success"}
+
+
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out = dict(pairs)
+    if len(out) != len(pairs):                           # two readers could disagree on which value counts
+        raise ValueError("the same key appears twice in the body")
+    return out
+
+
+def _check_types(body: dict[str, Any]) -> None:
+    for k, v in body.items():
+        if k in TEXT_FIELDS and v is not None and not isinstance(v, str):
+            raise ValueError(f"'{k}' must be text")
+        if k in BOOL_FIELDS and not isinstance(v, bool):
+            raise ValueError(f"'{k}' must be true or false")      # "false" as a string must not be guessed at
+
+
+def _encode(payload: Any) -> bytes:
+    return json.dumps(to_jsonable(payload), default=str).encode()
 
 
 def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTPRequestHandler]:
@@ -84,6 +111,18 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
         missing = [k for k in keys if not body.get(k)]
         if missing:
             raise ApiError(400, f"missing field(s): {', '.join(missing)}")
+
+    def finite(value: Any, name: str, lo: float = float("-inf"), hi: float = float("inf")) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
+                or not lo <= value <= hi:
+            raise ApiError(400, f"'{name}' is not a valid number")
+        return float(value)
+
+    def limit(q: dict, default: int, most: int) -> int:
+        raw = q.get("limit", [str(default)])[0]
+        if not (raw.isascii() and raw.isdigit()):
+            raise ApiError(400, "'limit' must be a positive number")
+        return max(1, min(most, int(raw[:12])))
 
     @route("GET", "/status")
     def status(q, b):
@@ -136,17 +175,14 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
     @route("POST", "/killswitch")
     def killswitch(q, b):
         need(b, "by")
-        engaged = b.get("engaged", True)
-        if not isinstance(engaged, bool):
-            raise ValueError("'engaged' must be true or false")      # "false" as a string must not be guessed at
-        aips.set_kill_switch(engaged, b["by"], b.get("reason", ""))
+        aips.set_kill_switch(b.get("engaged", True), b["by"], b.get("reason", ""))
         return {"kill_switch": aips.policy.kill_switch}
 
     @route("POST", "/access-events")
     def access(q, b):
         need(b, "identity_id", "action", "resource")
         dec = aips.ingest_access(AccessEvent(b["identity_id"], b["action"], b["resource"],
-                                             float(b.get("ts") or aips.clock.now()), b.get("source_ip"),
+                                             finite(b.get("ts") or aips.clock.now(), "ts"), b.get("source_ip"),
                                              bool(b.get("success", True)), b.get("session_id")))
         return {"allowed": dec.allowed, "risk": dec.risk, "reasons": dec.reasons,
                 "finding": dec.finding.id if dec.finding else None}
@@ -156,7 +192,7 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
         need(b, "asset", "title")
         f = Finding(detector=f"external:{b.get('source', 'api')}", category=Category(b.get("category", "security")),
                     severity=Severity.parse(b.get("severity", "MEDIUM")),
-                    confidence=float(b.get("confidence", 0.7)), asset_id=b["asset"], title=b["title"],
+                    confidence=finite(b.get("confidence", 0.7), "confidence", 0.0, 1.0), asset_id=b["asset"], title=b["title"],
                     description=b.get("description", ""), created_at=aips.clock.now(),
                     signal=b.get("signal", "external_alert"),
                     evidence=[Evidence("alert", b.get("source", "api"), dict(b), aips.clock.now())])
@@ -176,7 +212,7 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
         need(b, "reviewer")
         if "grant" not in b:
             raise ApiError(400, "missing field: grant")
-        return aips.review_appeal(id, b["reviewer"], bool(b["grant"]), b.get("note", ""), b.get("allow_action"),
+        return aips.review_appeal(id, b["reviewer"], b["grant"], b.get("note", ""), b.get("allow_action"),
                                   b.get("allow_resource", "*"))
 
     @route("POST", "/baselines/{asset}")
@@ -186,13 +222,12 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
 
     @route("GET", "/audit")
     def audit(q, b):
-        limit = min(1000, int(q.get("limit", ["100"])[0]))
-        return [r.__dict__ for r in aips.audit.records(q.get("prefix", [None])[0], limit)]
+        return [r.__dict__ for r in aips.audit.records(q.get("prefix", [None])[0], limit(q, 100, 1000))]
 
     @route("GET", "/mesh")
     def mesh(q, b):
         return {"capabilities": aips.mesh.capabilities(), "stats": aips.mesh.snapshot(),
-                "recent": aips.mesh.recent(int(q.get("limit", ["50"])[0]))}
+                "recent": aips.mesh.recent(limit(q, 50, 1000))}
 
     @route("POST", "/mesh/call")
     def mesh_call(q, b):
@@ -233,7 +268,7 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
     @route("GET", "/agents")
     def agents(q, b):
         return {"status": aips.agents.snapshot(),
-                "recent": aips.agents.history(q.get("agent", [None])[0], int(q.get("limit", ["50"])[0]))}
+                "recent": aips.agents.history(q.get("agent", [None])[0], limit(q, 50, 1000))}
 
     @route("POST", "/agents/{agent}/release")
     def agent_release(q, b, agent):
@@ -248,12 +283,16 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
     class Handler(BaseHTTPRequestHandler):
         server_version = "aips"
         sys_version = ""
+        timeout = 30                                     # seconds of silence before a connection is dropped
 
         def log_message(self, fmt: str, *args: Any) -> None:  # route through logging
             log.info("%s %s", self.address_string(), fmt % args)
 
         def _send(self, status: int, payload: Any, ctype: str = "application/json") -> None:
-            body = payload.encode() if isinstance(payload, str) else json.dumps(to_jsonable(payload), default=str).encode()
+            body = payload.encode() if isinstance(payload, str) else _encode(payload)
+            self._send_raw(status, body, ctype)
+
+        def _send_raw(self, status: int, body: bytes, ctype: str = "application/json") -> None:
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
@@ -267,7 +306,10 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
             return h.startswith("Bearer ") and hmac.compare_digest(h[7:].encode(), token.encode())
 
         def _dispatch(self, method: str) -> None:
-            url = urlparse(self.path)
+            try:
+                url = urlparse(self.path)
+            except ValueError:
+                return self._send(400, {"error": "bad address"})
             if method == "GET" and url.path == "/health":
                 return self._send(200, {"ok": True})
             if not self._authorised():
@@ -277,15 +319,23 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
                     return self._send(200, aips.metrics_text(), "text/plain; version=0.0.4")
             body: dict[str, Any] = {}
             if method == "POST":
-                n = int(self.headers.get("Content-Length") or 0)
+                length = self.headers.get("Content-Length") or "0"
+                if not (length.isascii() and length.isdigit()):
+                    return self._send(400, {"error": "bad Content-Length"})
+                n = int(length[:20])
                 if n > MAX_BODY:
                     return self._send(413, {"error": "body too large"})
                 try:
-                    body = json.loads(self.rfile.read(n) or b"{}")
+                    body = json.loads(self.rfile.read(n) or b"{}", object_pairs_hook=_no_duplicates)
                     if not isinstance(body, dict):
-                        raise ValueError
-                except ValueError:
+                        raise ValueError("body must be a JSON object")
+                    _check_types(body)
+                except RecursionError:
+                    return self._send(400, {"error": "body is nested too deeply"})
+                except json.JSONDecodeError:
                     return self._send(400, {"error": "body must be a JSON object"})
+                except ValueError as exc:
+                    return self._send(400, {"error": str(exc)})
             for m, pattern, fn in routes:
                 if m != method:
                     continue
@@ -293,12 +343,16 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
                 if params is None:
                     continue
                 try:
-                    with lock:
-                        return self._send(200, fn(parse_qs(url.query), body, **params))
+                    with lock:                           # turn live objects into bytes before letting go of the lock
+                        data = _encode(fn(parse_qs(url.query), body, **params))
                 except ApiError as exc:
                     return self._send(exc.status, {"error": str(exc)})
                 except (KeyError, ValueError) as exc:
                     return self._send(400, {"error": str(exc)})
+                except Exception:  # noqa: BLE001 - answer the caller, keep the details in the log
+                    log.exception("%s %s failed", method, url.path)
+                    return self._send(500, {"error": "internal error"})
+                return self._send_raw(200, data)
             return self._send(404, {"error": "not found"})
 
         def do_GET(self) -> None:  # noqa: N802

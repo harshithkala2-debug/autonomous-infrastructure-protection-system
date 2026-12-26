@@ -97,7 +97,8 @@ class TokenAuthority:
         self.tasks[manifest.task_id] = manifest
 
     def _sig(self, tid: str, agent: str, task: str, door: str, resource: str, exp: float) -> str:
-        msg = f"{tid}|{agent}|{task}|{door}|{resource}|{exp:.3f}".encode()
+        # JSON keeps the fields apart whatever characters they contain
+        msg = json.dumps([tid, agent, task, door, resource, f"{exp:.3f}"]).encode()
         return hmac.new(self._key, msg, hashlib.sha256).hexdigest()
 
     def issue(self, agent: str, task: str, door: str, resource: str) -> Token:
@@ -135,10 +136,14 @@ class TokenAuthority:
             return False, "token is for a different agent, task, door or resource"
         return True, "valid"
 
-    def consume(self, tok: Token) -> None:
+    def consume(self, tok: Token) -> bool:
+        """Use a token up. False when it was already used, so two requests at the same moment cannot share one."""
         with self._lock:
-            if tok.id in self.issued:
-                self.issued[tok.id]["used"] = True
+            rec = self.issued.get(tok.id)
+            if rec is None or rec["used"]:
+                return False
+            rec["used"] = True
+            return True
 
 
 # =============================================================================================== trust
@@ -351,8 +356,9 @@ class DoorKeeper:
             opened, reason = True, f"{allows}/{len(votes)} guards agree"
         else:
             opened, reason = False, f"only {allows}/{len(votes)} guards agree (need {self.quorum})"
+        if opened and not self.authority.consume(token):      # single use: another request was faster
+            opened, reason = False, "token already used (replay)"
         if opened:
-            self.authority.consume(token)          # single use
             self.ledger.note(req.agent, granted=1)
             if txn is not None:
                 txn.record(req.door)

@@ -87,7 +87,9 @@ class ProtectedStore:
             raise IntegrityError(f"storage index failed verification ({why}); refusing writes")
         with self._lock:
             digest = self.objects.put(data)
-            n = len(self.versions(name)) + 1
+            self.repair(digest, data)                # the same content may be on disk already, but damaged
+            # counted over the whole history, so a version number is never used twice, not even after a delete
+            n = 1 + sum(1 for r in self.index.records("put") if r.payload["name"] == name)
             lock_until = now + self.retention_s
             self.index.append(by, "put", {"name": name, "version": n, "digest": digest, "size": len(data),
                                           "lock_until": lock_until})
@@ -128,13 +130,14 @@ class ProtectedStore:
         return True
 
     def delete(self, name: str, by: str, now: float) -> None:
-        vs = self.versions(name)
-        if not vs:
-            raise KeyError(name)
-        until = max(v.lock_until for v in vs)
-        if now < until:
-            raise RetentionLocked(f"{name} is retention-locked for another {until - now:.0f}s")
-        self.index.append(by, "delete", {"name": name})
+        with self._lock:                             # a version stored at the same moment must not be lost
+            vs = self.versions(name)
+            if not vs:
+                raise KeyError(name)
+            until = max(v.lock_until for v in vs)
+            if now < until:
+                raise RetentionLocked(f"{name} is retention-locked for another {until - now:.0f}s")
+            self.index.append(by, "delete", {"name": name})
 
 
 def write_private(path: Path, data: bytes) -> None:

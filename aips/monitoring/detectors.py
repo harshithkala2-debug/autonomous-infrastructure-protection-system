@@ -8,7 +8,10 @@ asset is weighted more heavily.
 
 from __future__ import annotations
 
+import hashlib
+import logging
 import math
+import re
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any
@@ -17,6 +20,9 @@ from ..core.models import Category, Evidence, Finding, Severity
 from ..repair.baseline import DesiredStateStore
 from ..telemetry.inventory import Inventory
 from ..telemetry.sources import Observation
+
+
+log = logging.getLogger("aips.detectors")
 
 
 class MetricHistory:
@@ -105,6 +111,8 @@ class ThresholdRule:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ThresholdRule":
+        if d.get("op", ">") not in (">", ">=", "<", "<="):
+            raise ValueError(f"threshold for {d['metric']}: op must be one of > >= < <=, not {d['op']!r}")
         return cls(d["metric"], d.get("op", ">"), float(d["value"]), Severity.parse(d.get("severity", "MEDIUM")),
                    Category(d.get("category", "performance")), d.get("signal", f"threshold:{d['metric']}"),
                    int(d.get("for_cycles", 1)), d.get("assets"))
@@ -273,6 +281,20 @@ class CapacityForecastDetector(Detector):
         return out
 
 
+_SECRET_KEY = re.compile(r"passw|secret|token|api_?key|private_?key|credential", re.I)
+
+
+def _masked(path: str, value: Any) -> Any:
+    """Evidence goes to the audit log, the API and notifications: say that a secret changed, never what it is."""
+    if isinstance(value, dict):
+        return {k: _masked(f"{path}.{k}", v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_masked(path, v) for v in value]
+    if value is None or isinstance(value, bool) or not _SECRET_KEY.search(path):
+        return value
+    return "sha256:" + hashlib.sha256(str(value).encode()).hexdigest()[:12]
+
+
 class DriftDetector(Detector):
     """Compares live configuration with the recorded known-good baseline."""
 
@@ -296,7 +318,8 @@ class DriftDetector(Detector):
                 + (f", {len(sensitive)} security-sensitive" if sensitive else ""),
                 "config_drift",
                 [Evidence("config_diff", self.name,
-                          {"diffs": [{"path": d.path, "expected": d.expected, "actual": d.actual,
+                          {"diffs": [{"path": d.path, "expected": _masked(d.path, d.expected),
+                                      "actual": _masked(d.path, d.actual),
                                       "change": d.change, "security_sensitive": d.security_sensitive}
                                      for d in diffs]}, obs.ts)],
                 category=Category.SECURITY if sensitive else Category.CONFIGURATION,
@@ -364,11 +387,17 @@ class ExternalAlertDetector(Detector):
         for ev in obs.events:
             if ev.get("type") != "alert":
                 continue
-            out.append(self._finding(
-                ctx, ev["asset"], Severity.parse(ev.get("severity", "MEDIUM")), float(ev.get("confidence", 0.7)),
-                ev.get("title", "external alert"), ev.get("signal", "external_alert"),
-                [Evidence("alert", ev.get("source", self.name), dict(ev), obs.ts)],
-                category=Category(ev.get("category", "security")), tags={"key": str(ev.get("key", ""))}))
+            try:
+                conf = float(ev.get("confidence", 0.7))
+                if not math.isfinite(conf):
+                    raise ValueError("confidence is not a number")
+                out.append(self._finding(
+                    ctx, str(ev["asset"]), Severity.parse(ev.get("severity", "MEDIUM")), min(1.0, max(0.0, conf)),
+                    str(ev.get("title", "external alert")), str(ev.get("signal", "external_alert")),
+                    [Evidence("alert", str(ev.get("source", self.name)), dict(ev), obs.ts)],
+                    category=Category(ev.get("category", "security")), tags={"key": str(ev.get("key", ""))}))
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                log.warning("skipped a malformed external alert: %s", exc)      # the other alerts still count
         return out
 
 

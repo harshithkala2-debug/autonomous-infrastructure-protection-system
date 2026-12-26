@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import getpass
 import json
+import logging
 import os
 import sys
 import time
+import unicodedata
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -22,6 +25,13 @@ def _passphrase(args, prompt: str = "Human passphrase: ", confirm: bool = False)
     if confirm and getpass.getpass("Repeat it: ") != p:
         raise SystemExit("passphrases did not match")
     return p
+
+
+def plain(text: str) -> str:
+    """Requests come from other machines: what a human approves must look exactly like what it is, so colour codes,
+    line breaks and invisible or right-to-left characters are written out."""
+    return "".join(c if unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp") else f"\\u{ord(c):04x}"
+                   for c in str(text))
 
 
 def _local(url: str, path: str, body: dict | None = None):
@@ -63,6 +73,9 @@ def cmd_web(args) -> int:
         if not dom_path.exists():
             print(f"no trust domain in {h}; run: aips web init --domain NAME")
             return 1
+        if args.verb in ("issue", "revoke") and not args.node:
+            print(f"which node? aips web {args.verb} NAME")
+            return 2
         d = TrustDomain.load(dom_path)
         if args.verb == "issue":
             cred = d.issue(args.node, [r.strip() for r in args.roles.split(",") if r.strip()], args.hub or "")
@@ -91,7 +104,10 @@ def cmd_web(args) -> int:
         try:
             while True:
                 time.sleep(5)
-                hub.tick()
+                try:
+                    hub.tick()
+                except Exception:  # noqa: BLE001 - one bad cycle must not take the hub down
+                    logging.getLogger("aips.web").exception("hub cycle failed")
         except KeyboardInterrupt:
             srv.shutdown()
         return 0
@@ -116,7 +132,7 @@ def cmd_web(args) -> int:
         if req is None:
             print("no such pending request")
             return 1
-        print(f"approve {req['kind']}: {req['action']}")
+        print(f"approve {plain(req['kind'])}: {plain(req['action'])}")
         token = HumanLock(human_path).approve(_passphrase(args), req["id"], req["action"])
         code, body = _local(args.hub, "/web/approve", {"request_id": req["id"], "token": token})
         print(json.dumps(body, indent=2))

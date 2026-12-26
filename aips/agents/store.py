@@ -10,9 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import sqlite3
 import tempfile
 import threading
+import uuid
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
@@ -30,6 +34,7 @@ CREATE TABLE IF NOT EXISTS taint (session TEXT PRIMARY KEY, at REAL, reason TEXT
 CREATE TABLE IF NOT EXISTS checkpoints (
     id INTEGER PRIMARY KEY AUTOINCREMENT, call_id TEXT NOT NULL, agent TEXT NOT NULL, ts REAL NOT NULL,
     path TEXT NOT NULL, existed INTEGER NOT NULL, blob TEXT, size INTEGER, restored INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS unfrozen (agent TEXT PRIMARY KEY, at REAL);
 CREATE INDEX IF NOT EXISTS ckpt_call ON checkpoints(call_id);
 CREATE TABLE IF NOT EXISTS reverts (
     id TEXT PRIMARY KEY, agent TEXT NOT NULL, ts REAL NOT NULL, by TEXT, entries TEXT NOT NULL,
@@ -67,6 +72,7 @@ class CheckpointRow:
     blob: str | None
     size: int | None
     restored: bool
+    mode: int | None = None
 
 
 class AgentStore:
@@ -75,15 +81,26 @@ class AgentStore:
         if blob_dir is None:
             blob_dir = (Path(tempfile.mkdtemp(prefix="aips-agent-blobs-")) if self.path == ":memory:"
                         else Path(self.path).with_name("blobs"))
+            if self.path == ":memory:":                  # a throw-away store cleans up after itself
+                weakref.finalize(self, shutil.rmtree, str(blob_dir), ignore_errors=True)
         self.blob_dir = Path(blob_dir)
-        self.blob_dir.mkdir(parents=True, exist_ok=True)
-        if self.path != ":memory:":
-            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        # call history and saved files can hold private data: on POSIX only the owner may read what we create here
+        for d in ([] if self.path == ":memory:" else [Path(self.path).parent]) + [self.blob_dir]:
+            if not d.exists():
+                d.mkdir(parents=True, exist_ok=True)
+                if os.name == "posix":
+                    d.chmod(0o700)
         self._db = sqlite3.connect(self.path, timeout=10.0, check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         if self.path != ":memory:":
             self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(SCHEMA)
+        if "mode" not in {r[1] for r in self._db.execute("PRAGMA table_info(checkpoints)")}:      # databases before 1.9
+            try:
+                self._db.execute("ALTER TABLE checkpoints ADD COLUMN mode INTEGER")
+            except sqlite3.OperationalError as exc:      # another hook process added it at the same moment
+                if "duplicate column" not in str(exc):
+                    raise
         self._lock = threading.RLock()
 
     def close(self) -> None:
@@ -97,6 +114,15 @@ class AgentStore:
                 (row.call_id, row.agent, row.session, row.ts, row.tool, row.intent, json.dumps(row.args, default=str),
                  row.fingerprint, row.verdict, row.risk, json.dumps(row.reasons), int(row.flagged), int(row.executed),
                  None if row.success is None else int(row.success), None, int(row.reverted)))
+
+    def archive_call(self, call_id: str) -> None:
+        """Move an earlier call that used this id (and its checkpoints) to a new id, so history is never overwritten."""
+        with self._lock:
+            if self._db.execute("SELECT 1 FROM calls WHERE call_id=?", (call_id,)).fetchone() is None:
+                return
+            old = f"{call_id}~{uuid.uuid4().hex[:8]}"
+            self._db.execute("UPDATE calls SET call_id=? WHERE call_id=?", (old, call_id))
+            self._db.execute("UPDATE checkpoints SET call_id=? WHERE call_id=?", (old, call_id))
 
     def set_result(self, call_id: str, success: bool, ts: float) -> bool:
         with self._lock:
@@ -117,7 +143,8 @@ class AgentStore:
         return _call(r) if r else None
 
     def calls(self, agent: str | None = None, since: float = 0.0, session: str | None = None,
-              limit: int = 5000) -> list[CallRow]:
+              limit: int | None = 5000) -> list[CallRow]:
+        """The latest ``limit`` calls (None: all), oldest first."""
         q, args = "SELECT * FROM calls WHERE ts >= ?", [since]
         if agent is not None:
             q += " AND agent = ?"
@@ -125,9 +152,9 @@ class AgentStore:
         if session is not None:
             q += " AND session = ?"
             args.append(session)
-        q += " ORDER BY ts, rowid LIMIT ?"
-        args.append(limit)
-        return [_call(r) for r in self._db.execute(q, args)]
+        q += " ORDER BY ts DESC, rowid DESC LIMIT ?"
+        args.append(-1 if limit is None else limit)
+        return [_call(r) for r in self._db.execute(q, args)][::-1]
 
     def count(self, agent: str, since: float, verdicts: tuple[str, ...] | None = None,
               fingerprint: str | None = None) -> int:
@@ -160,9 +187,14 @@ class AgentStore:
         with self._lock:
             self._db.execute("INSERT OR REPLACE INTO frozen VALUES (?,?,?,?)", (agent, reason, at, by))
 
-    def unfreeze(self, agent: str) -> bool:
+    def unfreeze(self, agent: str, at: float = 0.0) -> bool:
         with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO unfrozen VALUES (?,?)", (agent, at))
             return self._db.execute("DELETE FROM frozen WHERE agent=?", (agent,)).rowcount > 0
+
+    def unfrozen_at(self, agent: str) -> float:
+        r = self._db.execute("SELECT at FROM unfrozen WHERE agent=?", (agent,)).fetchone()
+        return float(r[0]) if r else 0.0
 
     def frozen(self) -> dict[str, dict[str, Any]]:
         return {r["agent"]: {"reason": r["reason"], "at": r["at"], "by": r["by"]}
@@ -191,9 +223,14 @@ class AgentStore:
         p = self.blob_dir / sha[:2] / sha
         if not p.exists():
             p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.with_suffix(".tmp")
-            tmp.write_bytes(data)
-            tmp.replace(p)
+            tmp = p.with_name(f"{sha}.{uuid.uuid4().hex[:8]}.tmp")     # several hook processes may save the same file
+            try:
+                tmp.write_bytes(data)
+                tmp.replace(p)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+                if not p.exists():
+                    raise
         return sha
 
     def get_blob(self, sha: str) -> bytes:
@@ -203,10 +240,10 @@ class AgentStore:
         return data
 
     def add_checkpoint(self, call_id: str, agent: str, ts: float, path: str, existed: bool,
-                       blob: str | None, size: int | None) -> None:
+                       blob: str | None, size: int | None, mode: int | None = None) -> None:
         with self._lock:
-            self._db.execute("INSERT INTO checkpoints (call_id, agent, ts, path, existed, blob, size) "
-                             "VALUES (?,?,?,?,?,?,?)", (call_id, agent, ts, path, int(existed), blob, size))
+            self._db.execute("INSERT INTO checkpoints (call_id, agent, ts, path, existed, blob, size, mode) "
+                             "VALUES (?,?,?,?,?,?,?,?)", (call_id, agent, ts, path, int(existed), blob, size, mode))
 
     def checkpoints(self, call_id: str | None = None, agent: str | None = None) -> list[CheckpointRow]:
         q, args = "SELECT * FROM checkpoints WHERE 1=1", []
@@ -217,7 +254,7 @@ class AgentStore:
             q += " AND agent=?"
             args.append(agent)
         return [CheckpointRow(r["id"], r["call_id"], r["agent"], r["ts"], r["path"], bool(r["existed"]), r["blob"],
-                              r["size"], bool(r["restored"])) for r in self._db.execute(q + " ORDER BY id", args)]
+                              r["size"], bool(r["restored"]), r["mode"]) for r in self._db.execute(q + " ORDER BY id", args)]
 
     def mark_restored(self, ids: list[int], value: bool = True) -> None:
         with self._lock:

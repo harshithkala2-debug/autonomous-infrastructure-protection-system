@@ -89,13 +89,14 @@ hmac_key_env = "AIPS_BACKUP_HMAC"
 # encryption_key_env = "AIPS_BACKUP_KEY"   # 64 hex chars; requires `pip install aips[crypto]`
 replication_ip = "10.0.0.5"
 asset_id = "main-data"
-exclude = ["tmp/"]
+exclude = ["tmp/"]                  # a folder, a file, or a pattern such as "*.tmp"
 [backup.policy]
 interval_s = 3600
 keep_last = 24
 keep_daily = 7
 keep_weekly = 4
 keep_monthly = 6
+drill_interval_s = 604800           # test-restore the latest clean snapshot this often (0 = never)
 [backup.vault]
 root = "runtime/vault"
 allowed_networks = ["10.0.0.0/8"]   # the organisation's own networks; kept private, never logged

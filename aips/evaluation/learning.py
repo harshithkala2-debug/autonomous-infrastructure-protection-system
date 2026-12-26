@@ -11,6 +11,7 @@ silenced entirely.
 from __future__ import annotations
 
 import json
+import os
 import threading
 from collections import defaultdict
 from pathlib import Path
@@ -22,6 +23,7 @@ class OutcomeMemory:
         self._fp: dict[str, list[int]] = defaultdict(lambda: [0, 0])     # fingerprint -> [tp, fp]
         self._det: dict[str, list[int]] = defaultdict(lambda: [0, 0])    # detector -> [tp, fp]
         self._lock = threading.Lock()
+        self._save_lock = threading.Lock()
         if self.path and self.path.exists():
             data = json.loads(self.path.read_text(encoding="utf-8"))
             self._fp.update({k: list(v) for k, v in data.get("fingerprints", {}).items()})
@@ -58,4 +60,7 @@ class OutcomeMemory:
         if not self.path:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.snapshot(), indent=2), encoding="utf-8")
+        with self._save_lock:
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(json.dumps(self.snapshot(), indent=2), encoding="utf-8")
+            os.replace(tmp, self.path)                    # a crash half-way must not lose the whole history

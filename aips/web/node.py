@@ -12,6 +12,7 @@ telemetry, pulls jobs for its roles and verifies that every response really come
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import ssl
@@ -47,8 +48,11 @@ class WebClient:
         except urllib.error.HTTPError as e:
             status, data, rh = e.code, e.read(), dict(e.headers.items())
         if status == 401:
-            raise TrustError(json.loads(data or b"{}").get("error", "unauthorised"),
-                             "the hub rejected this node's credential")
+            try:
+                code = str(json.loads(data or b"{}")["error"])
+            except (ValueError, KeyError, TypeError):      # some proxy or portal in between, not the hub
+                raise RuntimeError("something that is not the hub answered 401") from None
+            raise TrustError(code, f"the hub rejected this node's credential ({code})")
         self.cred.verify_response(headers["X-AIPS-Nonce"], status, data, rh)
         payload = json.loads(data or b"null")
         if status >= 400:
@@ -122,6 +126,22 @@ def _metrics(running: int, errors: int) -> dict[str, float]:
     return m
 
 
+def _clamp(own: SandboxLimits, asked: dict[str, Any]) -> SandboxLimits:
+    """A job may ask for less than this machine allows, never for more."""
+    out: dict[str, Any] = {}
+    for k, mine in vars(own).items():
+        want = asked.get(k, mine)
+        if k == "network":
+            out[k] = bool(mine and want)
+        elif isinstance(mine, bool):                       # protections: can be added, not switched off
+            out[k] = bool(mine or want)
+        elif isinstance(want, (int, float)) and not isinstance(want, bool) and want > 0:
+            out[k] = type(mine)(min(mine, want))
+        else:
+            raise ValueError(f"bad limit {k}: {want!r}")
+    return SandboxLimits(**out)
+
+
 class WebNode:
     def __init__(self, cred: Credential, state_dir: str | Path, hub_url: str | None = None,
                  cafile: str | None = None, limits: SandboxLimits | None = None,
@@ -136,6 +156,7 @@ class WebNode:
         self.errors = 0
         self.stopped = threading.Event()
         self.handled: list[str] = []
+        self.alive_s = 10.0
 
     def heartbeat(self) -> Any:
         m = self.metrics_fn() if self.metrics_fn else _metrics(self.running, self.errors)
@@ -144,8 +165,7 @@ class WebNode:
     def execute(self, job: dict[str, Any]) -> Any:
         p = job["payload"]
         if job["type"] == "sandbox" and self.sandbox is not None:
-            lim = SandboxLimits(**{k: v for k, v in (p.get("limits") or {}).items()
-                                   if k in SandboxLimits.__dataclass_fields__})
+            lim = _clamp(self.sandbox.limits, p.get("limits") or {})
             files = {k: base64.b64decode(v) for k, v in (p.get("files") or {}).items()}
             res = self.sandbox.run(p["command"], files=files, limits=lim)
             out = res.to_dict()
@@ -170,6 +190,8 @@ class WebNode:
         if not job:
             return None
         self.running += 1
+        finished = threading.Event()
+        threading.Thread(target=self._keep_alive, args=(finished,), daemon=True, name="aips-node-heartbeat").start()
         try:
             result = self.execute(job)
         except Exception as exc:  # noqa: BLE001 - report, never crash the node
@@ -177,18 +199,30 @@ class WebNode:
             result = {"error": f"{type(exc).__name__}: {exc}"}
         finally:
             self.running -= 1
+            finished.set()
         self.client.call("/web/result", {"job_id": job["id"], "result": result})
         self.handled.append(job["id"])
         return job["id"]
+
+    def _keep_alive(self, finished: threading.Event) -> None:
+        """A long job must not look like a dead machine: the hub would give it to another node."""
+        while not finished.wait(self.alive_s):
+            try:
+                self.heartbeat()
+            except Exception:  # noqa: BLE001 - the main loop reports problems with the hub
+                pass
 
     def run_forever(self, interval: float = 2.0) -> None:
         while not self.stopped.is_set():
             try:
                 if self.step() is None:
                     self.stopped.wait(interval)
-            except TrustError:
-                raise                                   # revoked or impostor hub: stop, a human must look
-            except (OSError, RuntimeError):
+            except TrustError as exc:
+                if exc.code != "clock_skew":            # e.g. just woken from sleep: the clock corrects itself
+                    raise                               # revoked or impostor hub: stop, a human must look
+                self.errors += 1
+                self.stopped.wait(interval * 2)
+            except (OSError, RuntimeError, ValueError, http.client.HTTPException):
                 self.errors += 1
                 self.stopped.wait(interval * 2)
 

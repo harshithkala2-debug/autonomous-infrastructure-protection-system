@@ -127,6 +127,7 @@ class ConflictingDecisionTests(unittest.TestCase):
     def test_containment_beats_availability(self):
         c = ConflictResolver()
         c.claim(ActionRequest("host.isolate", "db", {}, Level.L3_DECISION, "INC-1"), "INC-1", 1)
+        c.contained("db", "INC-1")
         why = c.check(ActionRequest("service.restart", "db", {}, Level.L2_EVALUATION, "INC-2"), "INC-2", 5)
         self.assertIn("contained", why or "")
         self.assertIsNone(c.check(ActionRequest("service.restart", "db", {}, Level.L3_DECISION, "INC-1"), "INC-1", 1))

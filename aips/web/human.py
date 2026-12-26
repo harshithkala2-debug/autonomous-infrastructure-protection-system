@@ -22,6 +22,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..backup.store import atomic_write
+
 ITERATIONS = 240_000
 MAX_BACKOFF_S = 30.0
 
@@ -50,8 +52,24 @@ class HumanLock:
         self._lock = threading.Lock()
         self._key: bytes | None = None
         self._used: set[str] = set()
-        self.state: _State | None = (_State(**json.loads(self.path.read_text(encoding="utf-8")))
-                                     if self.path.exists() else None)
+        self.state: _State | None = None
+        self._stamp: tuple[int, int, int] | None = None
+        self._refresh()
+
+    def _refresh(self) -> None:
+        """Follow the file: after ``aips web reset-passphrase`` a running hub must stop accepting approvals made
+        with the old passphrase."""
+        try:
+            st = os.stat(self.path)
+        except FileNotFoundError:
+            return
+        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+        if stamp == self._stamp:
+            return
+        state = _State(**json.loads(self.path.read_text(encoding="utf-8")))
+        if self.state is not None and state.verifier != self.state.verifier:
+            self._key = None
+        self.state, self._stamp = state, stamp
 
     # -- setup ---------------------------------------------------------------------------------------
     @staticmethod
@@ -79,16 +97,14 @@ class HumanLock:
 
     def _save(self) -> None:
         assert self.state is not None
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(vars(self.state)), encoding="utf-8")
-        try:
-            os.chmod(self.path, 0o600)
-        except OSError:  # pragma: no cover
-            pass
+        atomic_write(self.path, json.dumps(vars(self.state)).encode())
+        st = os.stat(self.path)
+        self._stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
 
     # -- unlocking -----------------------------------------------------------------------------------
     def check(self, passphrase: str, now: float | None = None) -> bytes:
         """Return the key for a correct passphrase. A wrong one costs a short, capped wait - never a lockout."""
+        self._refresh()
         if not self.state:
             raise ApprovalError("no human passphrase is set up; run: aips web init")
         now = time.time() if now is None else now
@@ -129,6 +145,7 @@ class HumanLock:
         return self.make_token(self.check(passphrase, now), request_id, action, ttl_s, now)
 
     def verify(self, token: str, request_id: str, action: str, now: float | None = None) -> None:
+        self._refresh()
         if self._key is None:
             raise ApprovalError("the hub is locked: a human must unlock it before approvals can be accepted")
         now = time.time() if now is None else now
@@ -143,7 +160,7 @@ class HumanLock:
             raise ApprovalError("approval has expired")
         expect = hmac.new(self._key, f"approve|{request_id}|{action_digest(action)}|{exp}".encode(),
                           hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(mac, expect):
+        if not hmac.compare_digest(mac.encode(), expect.encode()):
             raise ApprovalError("approval signature is not valid (not made with the human's passphrase, "
                                 "or the action changed)")
         with self._lock:

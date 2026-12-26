@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import time
 import urllib.error
@@ -15,6 +16,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Iterator
 
+from ... import __version__
 from .auth import TokenProvider
 
 COMPUTE = "https://compute.googleapis.com/compute/v1"
@@ -63,14 +65,22 @@ class GcpClient:
             raise ValueError("Google Cloud API URLs must be HTTPS")
         if params:
             url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params, doseq=True)
-        headers = {"Content-Type": "application/json", "User-Agent": "aips-gcp/1.2"}
-        if self.tokens is not None:
-            headers["Authorization"] = f"Bearer {self.tokens.token()}"
+        headers = {"Content-Type": "application/json", "User-Agent": f"aips-gcp/{__version__}"}
         data = json.dumps(body).encode() if body is not None else None
         delay = 1.0
+        renewed = False
         for attempt in range(self.retries + 1):
+            if self.tokens is not None:
+                headers["Authorization"] = f"Bearer {self.tokens.token()}"
             self.calls.append((method, url))
-            status, payload = self.transport(method, url, headers, data)
+            try:
+                status, payload = self.transport(method, url, headers, data)
+            except (OSError, http.client.HTTPException, ValueError) as exc:     # no answer, or not a usable one
+                status, payload = 503, {"error": {"message": f"{type(exc).__name__}: {exc}"}}
+            if status == 401 and self.tokens is not None and not renewed and attempt < self.retries:
+                self.tokens.invalidate()                      # revoked or expired early: get a new one, once
+                renewed = True
+                continue
             if status in (429, 500, 502, 503, 504) and attempt < self.retries:
                 self.sleep(delay)
                 delay = min(delay * 2, 30)

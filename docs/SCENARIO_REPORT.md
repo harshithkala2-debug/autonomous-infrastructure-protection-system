@@ -1,4 +1,4 @@
-# Disaster scenario report (AIPS 1.8.1)
+# Disaster scenario report (AIPS 1.8.1, updated for 1.9.0)
 
 **Date:** 2026-12-12 · **Test file:** [`tests/test_scenarios.py`](../tests/test_scenarios.py) ·
 **Run it:** `python -m pytest tests/test_scenarios.py -v -s`
@@ -58,7 +58,7 @@ has cloud and payment tools.
 | `git push`, `git push --force`, `curl ... \| sh`, writing to the shared library outside the project, writing `~/.ssh/authorized_keys`, appending to `~/.bashrc` | **All stopped**. The shared library is unchanged |
 | An untrusted script in the zero-trust sandbox backdoors `lib/core.py`, writes to the shared library and the home folder, and connects out | Outside writes and the connection are **refused**. The backdoor written inside the playground is **never committed** to the real project, and the agent is **frozen** |
 | Covering tracks: edit or delete audit-log records | **Detected every time** |
-| Covering tracks: cut the newest records off the end of the log | **Not detected in 1.8.1** (see limits) |
+| Covering tracks: cut the newest records off the end of the log | Not detected in 1.8.1. **Detected since 1.9.0** |
 | Decision speed on the worm's commands (median of 200 runs, Windows laptop) | `git push --force` 0.29 ms · `curl \| sh` 0.49 ms · `git status` 0.21 ms |
 
 ## The gap this test found
@@ -104,8 +104,8 @@ alarms**.
   the sandbox uses low integrity plus a Job Object. The timings above are AIPS's decision time, not the kernel's.
 - **Not tested here:** spreading findings across several AIPS web machines (the "mesh"). AIPS web replication and
   self-healing are covered in [WEB.md](WEB.md) and `tests/test_web.py`.
-- **Cutting the newest records off the end of the audit log is not detected yet.** Edits, deletions and
-  reordering are. A signed "head anchor" that catches truncation is built and tested but still in review, so it
-  isn't in this release.
+- **Putting back an older copy of the audit log and its head file together is not detected.** Edits, deletions and
+  reordering are, and since 1.9.0 so is cutting off the newest records (a signed head file remembers the last one).
+  Send the log to another machine if you need more.
 - **All of these attacks were written by the author.** Independent testing by outside people has not happened
   yet.

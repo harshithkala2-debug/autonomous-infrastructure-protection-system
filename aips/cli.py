@@ -5,7 +5,7 @@
     aips bench [--seeds 1-10] [--json FILE]
     aips run --config aips.toml [--once] [--no-api]
     aips audit verify FILE [--key-env VAR]
-    aips backup {snapshot,replicate,verify,restore,drill,prune,status} --config aips.toml
+    aips backup {snapshot,replicate,verify,restore,drill,prune,resume,status} --config aips.toml
     aips intel assess --config aips.toml [--offline] [--sources nvd,kev,osv,feeds]
     aips experience --db aips-data/experience.db [--signal overload] [--asset api]
     aips gcp {check,discover} --project PROJECT [--out inventory.toml]
@@ -78,7 +78,7 @@ def cmd_demo(args) -> int:
     passed = sum(r.passed for r in results)
     print(f"\n{passed}/{len(results)} scenarios passed")
     if args.json:
-        Path(args.json).write_text(json.dumps([result_to_dict(r) for r in results], indent=2, default=str))
+        Path(args.json).write_text(json.dumps([result_to_dict(r) for r in results], indent=2, default=str), encoding="utf-8")
         print(f"results written to {args.json}")
     return 0 if passed == len(results) else 1
 
@@ -98,7 +98,7 @@ def cmd_bench(args) -> int:
               f"{f(s['p95_time_to_resolve_s']):>8s} {s['mean_actions']:8.1f} {s['false_positive_incidents']:7d}")
     print(f"\noverall pass rate {out['overall_pass_rate']:.1%} over {len(seeds)} seed(s) in {out['wall_time_s']}s")
     if args.json:
-        Path(args.json).write_text(json.dumps(out, indent=2))
+        Path(args.json).write_text(json.dumps(out, indent=2), encoding="utf-8")
     return 0 if out["overall_pass_rate"] == 1.0 else 1
 
 
@@ -122,13 +122,21 @@ def cmd_run(args) -> int:
     if args.tick_seconds:
         tick_s = args.tick_seconds
     limit = 1 if args.once else args.ticks
+    failed = 0
     while not stop.is_set():
         t0 = time.time()
-        with lock:
-            rep = aips.tick()
-        logging.getLogger("aips").info("tick %d: %d findings, %d active incidents", rep.tick, rep.findings,
-                                       rep.active_incidents)
-        if limit and rep.tick >= limit:
+        try:
+            with lock:
+                rep = aips.tick()
+            failed = 0
+            logging.getLogger("aips").info("tick %d: %d findings, %d active incidents", rep.tick, rep.findings,
+                                           rep.active_incidents)
+        except Exception:  # noqa: BLE001 - a protection system must not switch itself off over one bad cycle
+            failed += 1
+            logging.getLogger("aips").exception("tick %d failed; trying again next cycle", aips.ticks)
+            if failed == 3:
+                aips.notifier.send("AIPS protection cycles are failing", "3 cycles in a row failed; see the log", "high")
+        if limit and aips.ticks >= limit:
             break
         stop.wait(max(0.0, tick_s - (time.time() - t0)))
     if srv:
@@ -142,44 +150,70 @@ def cmd_run(args) -> int:
                   "notifications": aips.notifier.outbox,
                   "observation": to_jsonable(aips.last_obs)}
         Path(args.report).write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
-    return 0
+    return 1 if failed else 0
 
 
 def cmd_audit(args) -> int:
     from .core.audit import AuditLedger
-    key = os.environ.get(args.key_env).encode() if args.key_env and os.environ.get(args.key_env) else None
+    from .config import decode_key
+    secret = os.environ.get(args.key_env, "") if args.key_env else ""
+    if args.key_env and not secret:
+        print(f"environment variable {args.key_env} is not set", file=sys.stderr)
+        return 2
+    key = decode_key(secret) if secret else None
     ok, bad, reason = AuditLedger.verify_file(args.file, key)
     print(("OK   " if ok else "BAD  ") + reason + (f" (first bad record: {bad})" if bad else ""))
     return 0 if ok else 1
 
 
 def cmd_backup(args) -> int:
+    from .backup.store import IntegrityError
     from .config import build, load_config
     aips = build(load_config(args.config))
     b = aips.backup
     if b is None:
         print("no [backup] section in configuration", file=sys.stderr)
         return 2
+    try:
+        out, ok = _backup_action(b, args)
+    except (IntegrityError, OSError, ValueError) as exc:
+        print(f"backup {args.action} failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(out, indent=2, default=str))
+    return 0 if ok else 1
+
+
+def _backup_action(b, args) -> tuple[dict, bool]:
+    ok = True
     if args.action == "snapshot":
         m = b.snapshot()
         out = {"snapshot": m.id, "files": len(m.files), "bytes": m.total_bytes, "suspect": m.suspect, "notes": m.notes}
     elif args.action == "replicate":
         out = b.replicate()
+        ok = not out.get("failed")
+    elif args.action == "resume":
+        out = {"accepted": b.resume_replication(args.accept_changes), "replication_held": b.replication_held}
     elif args.action == "verify":
         out = b.verify()
+        vault = out.get("vault", {})
+        ok = not (out["copy_manifests_bad"] or out["copy_objects_corrupt"] or vault.get("bad_objects")
+                  or vault.get("bad_manifests"))
     elif args.action == "restore":
-        out = vars(b.restore(args.snapshot, args.target))
+        out = vars(b.restore(args.snapshot, args.target, from_vault=args.from_vault, source_ip=b.replication_ip))
+        ok = out["verified"] and not out["errors"]
     elif args.action == "drill":
         out = b.restore_drill()
+        ok = out["ok"]
     elif args.action == "prune":
         out = {"deleted": b.prune()}
     else:
         out = b.status()
-    print(json.dumps(out, indent=2, default=str))
-    return 0
+    return out, ok
 
 
 def cmd_intel(args) -> int:
+    from http.client import HTTPException
+
     from .config import build, load_config
     from .intel.collectors import (FeedCollector, HttpFetcher, KEVCollector, NVDCollector, OSVCollector,
                                    enrich_from_nvd, load_fixture, merge_advisories, parse_feed, parse_kev,
@@ -188,6 +222,7 @@ def cmd_intel(args) -> int:
     aips = build(cfg)
     icfg = cfg.get("intel", {})
     sources = set(args.sources.split(",")) if args.sources else {"nvd", "kev", "osv", "feeds"}
+    errors: dict[str, str] = {}
     if args.offline:
         adv = merge_advisories(parse_nvd(json.loads(load_fixture("nvd_sample.json"))),
                                parse_kev(json.loads(load_fixture("kev_sample.json"))),
@@ -195,26 +230,37 @@ def cmd_intel(args) -> int:
         reports = parse_feed(load_fixture("postmortems.xml"))
     else:
         fetcher = HttpFetcher(Path(getattr(aips, "data_dir", ".")) / "intel-cache")
+        # the NVD key goes to NVD only, never to the other sites
+        nvd = NVDCollector(HttpFetcher(fetcher.cache_dir), os.environ.get(icfg.get("nvd_api_key_env", ""), None))
+        osv, feeds = OSVCollector(fetcher), FeedCollector(fetcher, icfg.get("feeds", []))
+
+        def gather(name: str, fn):
+            try:
+                return fn()
+            except (OSError, ValueError, KeyError, TypeError, HTTPException) as exc:  # one site down: use the others
+                errors[name] = str(exc)
+                return []
+
         groups = []
         if "nvd" in sources:
-            groups.append(NVDCollector(fetcher, os.environ.get(icfg.get("nvd_api_key_env", ""), None))
-                          .recent(int(icfg.get("nvd_days", 7))))
+            groups.append(gather("nvd", lambda: nvd.recent(int(icfg.get("nvd_days", 7)))))
         if "kev" in sources:
-            groups.append(KEVCollector(fetcher).fetch())
+            groups.append(gather("kev", KEVCollector(fetcher).fetch))
         if "osv" in sources:
-            groups.append(OSVCollector(fetcher).query_inventory(aips.inventory))
+            groups.append(gather("osv", lambda: osv.query_inventory(aips.inventory)))
         adv = merge_advisories(*groups)
         if "nvd" in sources:
-            enrich_from_nvd(adv, NVDCollector(fetcher, os.environ.get(icfg.get("nvd_api_key_env", ""), None)),
-                            aips.inventory)
-        reports = FeedCollector(fetcher, icfg.get("feeds", [])).fetch() if "feeds" in sources else []
+            enrich_from_nvd(adv, nvd, aips.inventory)
+        reports = feeds.fetch() if "feeds" in sources else []
+        errors |= osv.errors | feeds.errors
     summary = aips.run_intel(adv, reports)
     rep = aips.tick()
-    print(json.dumps({"summary": summary, "incidents_opened": rep.new_incidents}, indent=2))
+    print(json.dumps({"summary": summary, "incidents_opened": rep.new_incidents}
+                     | ({"sources_failed": errors} if errors else {}), indent=2))
     for i in rep.new_incidents:
         inc = aips.engine.incidents[i]
         print(f"  {inc.id} {inc.asset_id} {inc.signal} {inc.severity.name} -> {inc.status.value}")
-    return 0
+    return 1 if errors else 0
 
 
 def cmd_gcp(args) -> int:
@@ -367,6 +413,9 @@ def cmd_agent(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):         # an old Windows code page must not crash the output
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     p = argparse.ArgumentParser(prog="aips", description="Autonomous Infrastructure Protection System")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -416,10 +465,14 @@ def main(argv: list[str] | None = None) -> int:
     a.set_defaults(fn=cmd_audit)
 
     bk = sub.add_parser("backup", help="backup operations")
-    bk.add_argument("action", choices=["snapshot", "replicate", "verify", "restore", "drill", "prune", "status"])
+    bk.add_argument("action", choices=["snapshot", "replicate", "verify", "restore", "drill", "prune", "resume",
+                                       "status"])
     bk.add_argument("--config", required=True)
     bk.add_argument("--snapshot", default="latest_clean")
     bk.add_argument("--target")
+    bk.add_argument("--from-vault", action="store_true", help="restore: read from the vault, not the copy layer")
+    bk.add_argument("--accept-changes", action="store_true",
+                    help="resume: the mass change was legitimate; treat the suspect snapshots as good")
     bk.set_defaults(fn=cmd_backup)
 
     it = sub.add_parser("intel", help="assess public intelligence against the inventory")
