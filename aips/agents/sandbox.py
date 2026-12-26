@@ -95,10 +95,18 @@ def _snapshot(root: Path) -> dict[str, str]:
         for f in filenames:
             p = Path(dirpath) / f
             try:
+                if p.is_symlink():                       # note the link itself; never read what it points at
+                    out[p.relative_to(root).as_posix()] = "link:" + os.readlink(p)
+                    continue
                 out[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
             except OSError:
                 continue
     return out
+
+
+def _leaves(p: Path, root: Path) -> bool:
+    """Is this a link to something outside ``root``? Copying it would carry a file from outside into the jail."""
+    return p.is_symlink() and not Path(os.path.realpath(p)).is_relative_to(os.path.realpath(root))
 
 
 def _copy_tree(src: Path, dst: Path, budget: int, skip: Callable[[str], bool] | None = None) -> int:
@@ -112,6 +120,8 @@ def _copy_tree(src: Path, dst: Path, budget: int, skip: Callable[[str], bool] | 
             if skip is not None and skip((rel / f).as_posix()):
                 continue
             try:
+                if _leaves(s, src):
+                    continue
                 size = s.stat().st_size
             except OSError:
                 continue
@@ -343,15 +353,21 @@ class LocalSandbox:
         job_id = job_id or uuid.uuid4().hex[:12]
         jail = self.root / job_id
         work = jail / "work"
+        if not jail.resolve().is_relative_to(self.root.resolve()) or jail.resolve() == self.root.resolve():
+            raise ValueError(f"bad job id: {job_id}")
         work.mkdir(parents=True, exist_ok=False)
-        if workspace:
-            _copy_tree(Path(workspace), work, self.limits.max_copy_bytes, skip)
-        for rel, data in (files or {}).items():
-            dest = (work / rel).resolve()
-            if not str(dest).startswith(str(work.resolve())):
-                raise ValueError(f"file path escapes the jail: {rel}")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
+        try:
+            if workspace:
+                _copy_tree(Path(workspace), work, self.limits.max_copy_bytes, skip)
+            for rel, data in (files or {}).items():
+                dest = (work / rel).resolve()
+                if not dest.is_relative_to(work.resolve()):      # a plain text prefix would let `../work-evil` through
+                    raise ValueError(f"file path escapes the jail: {rel}")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+        except BaseException:
+            shutil.rmtree(jail, ignore_errors=True)              # don't leave a half-filled jail behind
+            raise
         self.jobs[job_id] = jail
         return job_id, work
 
@@ -553,7 +569,11 @@ class HybridSandbox:
         tier = self.choose_tier(command, dec.verdict, learned)
         lim = limits or self.local.limits
         if tier == "remote":
-            files = _pack(Path(workspace), lim.max_copy_bytes) if workspace else {}
+            left_out: list[str] = []
+            files = _pack(Path(workspace), lim.max_copy_bytes, left_out) if workspace else {}
+            if left_out:
+                out.reasons.append(f"[sandbox] {len(left_out)} secret or unreadable file(s) were not sent to the node: "
+                                   + ", ".join(left_out[:3]))
             res = self.remote({"command": command, "files": files, "limits": vars(lim), "agent": agent_id})
             res.tier = "remote"
         else:
@@ -571,6 +591,14 @@ class HybridSandbox:
         src_root = self.local.workdir(job.job_id) if job.tier == "local" and job.job_id in self.local.jobs else None
         for rel, kind in job.changed.items():
             target = (ws / rel)
+            if not Path(os.path.realpath(target)).is_relative_to(os.path.realpath(ws)):
+                refused.append(f"{rel}: leads outside the workspace")
+                continue
+            if kind != "deleted" and src_root is not None and (
+                    (src_root / rel).is_symlink()
+                    or not Path(os.path.realpath(src_root / rel)).is_relative_to(os.path.realpath(src_root))):
+                refused.append(f"{rel}: the job left a link here, not a file")
+                continue
             if kind == "deleted":
                 call = ToolCall(agent_id, "Bash", {"command": f'rm "{target}"'}, session_id=session_id, cwd=str(ws))
             else:
@@ -595,16 +623,26 @@ class HybridSandbox:
         return {"applied": applied, "refused": refused}
 
 
-def _pack(root: Path, budget: int) -> dict[str, bytes]:
+def _pack(root: Path, budget: int, left_out: list[str] | None = None) -> dict[str, bytes]:
+    """The workspace as a payload for another machine. Secret files, links that lead outside and unreadable files
+    stay here; their names are added to ``left_out``."""
     out: dict[str, bytes] = {}
     used = 0
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
         for f in filenames:
             p = Path(dirpath) / f
-            data = p.read_bytes()
+            rel = p.relative_to(root).as_posix()
+            try:
+                data = None if _SECRET_PATH.search("/" + rel) or _leaves(p, root) else p.read_bytes()
+            except OSError:
+                data = None
+            if data is None:
+                if left_out is not None:
+                    left_out.append(rel)
+                continue
             used += len(data)
             if used > budget:
                 raise ValueError("workspace is larger than the sandbox copy budget")
-            out[p.relative_to(root).as_posix()] = data
+            out[rel] = data
     return out

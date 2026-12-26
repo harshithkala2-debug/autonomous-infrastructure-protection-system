@@ -46,7 +46,7 @@ if (-not (Test-Path (Join-Path $Venv "Scripts\python.exe"))) {
     if ($LASTEXITCODE -ne 0) { Write-Host "Could not create the AIPS folder at $Venv" -ForegroundColor Red; exit 1 }
 }
 $VPy = Join-Path $Venv "Scripts\python.exe"
-& $VPy -m pip install --quiet --disable-pip-version-check --upgrade $Source
+& $VPy -m pip install --quiet --disable-pip-version-check --upgrade --force-reinstall $Source
 if ($LASTEXITCODE -ne 0) { Write-Host "Downloading AIPS failed. Check your internet connection and try again." -ForegroundColor Red; exit 1 }
 
 $Scripts = Join-Path $Venv "Scripts"

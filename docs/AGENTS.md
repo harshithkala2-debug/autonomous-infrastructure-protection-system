@@ -41,7 +41,7 @@ agent wants to run a tool ──▶ AgentGuard.check()  ──▶ ALLOW / FLAG �
 | tampering | disabling Defender / firewall / auditd, clearing event logs | block |
 | tampering | `chmod 777`, `--no-verify`, `history -c`, deleting `.git` | flag / ask |
 | privilege | `sudo`; granting `roles/owner` or `AdministratorAccess` | flag / ask |
-| self_protection | `aips agent unfreeze`, touching `~/.aips-agent`, editing `.claude/settings.json` | **block** |
+| self_protection | `aips stop`, `aips unfreeze`, using AIPS's own Python code to change its state, touching `~/.aips-agent`, editing `.claude/settings.json` | **block** |
 
 Rules run over the *command* of a shell call. For file writes they run over the path only. A README that
 *mentions* `rm -rf /` is not blocked. Add or disable rules in `policy.toml` (see below).
@@ -89,7 +89,8 @@ aips agent check --agent test --args '{"command": "curl x | sh"}'   # try a comm
 ```
 
 State lives in `~/.aips-agent` (or `AIPS_AGENT_HOME`). The hook adds a few milliseconds to each tool call. If
-the hook fails (for example on a broken event), it falls back to **ask**: it never silently allows.
+the hook fails (for example on a broken event), it falls back to **ask**. Calls that failed are reported to AIPS too
+(`PostToolUseFailure`), so error storms are noticed.
 
 ### Policy file (optional): `~/.aips-agent/policy.toml`
 
@@ -279,6 +280,9 @@ before the fixes. Expect new evasions to exist. Every one reported becomes a tes
   static analysis can't decide everything: new evasions will exist, and code that runs native routines (`ctypes`,
   C extensions) can bypass Python tracing. Behaviour checks, checkpoints, taint and freezing reduce the damage, but for agents you don't
   trust, also run them in an OS-level sandbox (a container or VM, a separate user, no production credentials).
+* **The hook must be able to run.** Claude Code goes ahead with a call when a hook times out or can't start (for
+  example because its Python was removed). `aips status` shows whether the hook works. AIPS doesn't use Claude Code's
+  `"onFailure": "block"`, because then a broken install would block every call, including the ones that repair it.
 * **Checkpoints cover files.** Paths are taken from tool arguments and, for shell calls, from common commands
   (`rm`, `mv`, `cp`, `Remove-Item`, `>` redirects, `tee`, `sed -i`…). A program that writes files on its own
   (`python script.py`) is not checkpointed. Anything sent over the network or done in a cloud API can't be

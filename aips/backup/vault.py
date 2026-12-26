@@ -17,11 +17,15 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
 from .store import Cipher, IntegrityError, Manifest, ObjectStore, atomic_write
+
+
+log = logging.getLogger("aips.vault")
 
 
 class VaultAccessDenied(PermissionError):
@@ -49,9 +53,17 @@ class Vault:
             raise ValueError("vault requires at least one allowed network")
         self.store = ObjectStore(config.root, cipher=cipher, worm=True)
         self._locks_path = Path(config.root) / "locks.json"
-        self._locks: dict[str, float] = (json.loads(self._locks_path.read_text(encoding="utf-8"))
-                                         if self._locks_path.exists() else {})
+        self._locks: dict[str, float] = self._load_locks()
         self.access_log: list[dict] = []
+
+    def _load_locks(self) -> dict[str, float]:
+        if not self._locks_path.exists():
+            return {}
+        try:
+            return {str(k): float(v) for k, v in json.loads(self._locks_path.read_text(encoding="utf-8")).items()}
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            log.error("vault lock file is unreadable (%s); locks fall back to each snapshot's age", exc)
+            return {}
 
     def caller_ref(self, ip: str | None) -> str:
         return hashlib.sha256(f"{self.config.ip_hash_salt}|{ip}".encode()).hexdigest()[:16]
@@ -65,6 +77,7 @@ class Vault:
             except ValueError:
                 ok = False
         self.access_log.append({"op": op, "caller": self.caller_ref(source_ip), "allowed": ok})
+        del self.access_log[:-10_000]
         if not ok:
             raise VaultAccessDenied(f"vault {op} refused for caller {self.caller_ref(source_ip)}")
 
@@ -97,20 +110,26 @@ class Vault:
         return self.store.get(digest)
 
     def locked_until(self, snapshot_id: str) -> float:
-        return self._locks.get(snapshot_id, 0.0)
+        if snapshot_id in self._locks:
+            return self._locks[snapshot_id]
+        # no lock on record (lost or damaged lock file): the snapshot itself says how old it is
+        try:
+            m = self.store.load_manifest(snapshot_id)
+        except FileNotFoundError:
+            return 0.0
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return float("inf")
+        return m.created_at + self.config.retention_lock_s if m.verify(self.hmac_key) else float("inf")
 
     def delete_snapshot(self, snapshot_id: str, source_ip: str | None, now: float) -> None:
         self._gate(source_ip, "delete")
-        until = self._locks.get(snapshot_id, 0.0)
+        until = self.locked_until(snapshot_id)
         if now < until:
             raise RetentionLocked(f"snapshot {snapshot_id} is retention-locked for another {until - now:.0f}s")
         self.store.delete_manifest(snapshot_id)
         self._locks.pop(snapshot_id, None)
         self._save_locks()
-        referenced = {e.sha256 for m in self.store.manifests() for e in m.files.values()}
-        for d in list(self.store.digests()):
-            if d not in referenced:
-                self.store.delete_object(d)
+        self.store.collect_garbage()
 
     def scrub(self) -> dict[str, int]:
         """Re-verify every object and manifest in the vault (no network gate: local maintenance)."""
@@ -123,7 +142,8 @@ class Vault:
             except IntegrityError:
                 bad_objects += 1
         bad_manifests = sum(1 for m in self.store.manifests() if not m.verify(self.hmac_key))
-        return {"objects": total, "bad_objects": bad_objects, "bad_manifests": bad_manifests}
+        return {"objects": total, "bad_objects": bad_objects,
+                "bad_manifests": bad_manifests + len(self.store.unreadable)}
 
 
 def ensure_dir_private(path: str | os.PathLike) -> None:

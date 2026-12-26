@@ -47,11 +47,14 @@ def _secret(section: dict[str, Any], key: str, required: bool = False) -> bytes 
         if required:
             raise ConfigError(f"environment variable {env} is not set")
         return None
-    try:
-        return bytes.fromhex(val) if len(val) in (64, 128) and all(c in "0123456789abcdefABCDEF" for c in val) \
-            else val.encode()
-    except ValueError:
-        return val.encode()
+    return decode_key(val)
+
+
+def decode_key(val: str) -> bytes:
+    """64 or 128 hex characters are the key's bytes; anything else is used as text."""
+    if len(val) in (64, 128) and all(c in "0123456789abcdefABCDEF" for c in val):
+        return bytes.fromhex(val)
+    return val.encode()
 
 
 def load_config(path: str | Path) -> dict[str, Any]:

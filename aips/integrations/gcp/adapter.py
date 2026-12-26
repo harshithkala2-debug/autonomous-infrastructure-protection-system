@@ -6,7 +6,7 @@ AIPS action                 Google Cloud call                                   
 service.restart (VM)        ``instances.reset``                                              -
 service.restart (MIG)       ``instanceGroupManagers.applyUpdatesToInstances`` (RESTART)       -
 service.scale_out (MIG)     ``instanceGroupManagers.resize`` to target + n                    resize back
-network.block_port          new firewall rule ``aips-block-<port>`` DENY tcp:<port>, prio 100  delete the rule
+network.block_port          firewall rule DENY tcp:<port>, prio 100, for a tag only this VM gets  delete rule and tag
 host.isolate (VM)           add network tag ``aips-quarantine`` (+ deny-all rules for it)     remove the tag
 config.restore_baseline     PATCH drifted firewall rules back to baseline; DISABLE new         PATCH back / re-enable
                             (unapproved) rules - never delete
@@ -19,6 +19,7 @@ Anything not listed returns a clear "not supported" failure rather than guessing
 
 from __future__ import annotations
 
+import hashlib
 import re
 import time
 from typing import Any
@@ -26,6 +27,7 @@ from typing import Any
 from ...core.models import ActionRequest, ActionResult
 from ...repair.baseline import DesiredStateStore
 from ...repair.executor import InfrastructureAdapter
+from .auth import AuthError
 from .client import IAM, RESOURCE_MANAGER, GcpClient, GcpError
 from .discovery import GcpDiscovery, GcpTopology, firewall_config, managed_by_aips
 
@@ -68,7 +70,7 @@ class GcpAdapter(InfrastructureAdapter):
 
     # ------------------------------------------------------------------ actions
     def execute(self, req: ActionRequest) -> ActionResult:
-        if not _NAME.match(req.target) and not req.target.startswith("net-"):
+        if not _NAME.fullmatch(req.target) and not req.target.startswith("net-"):
             return self._fail(req, f"refused: '{req.target}' is not a valid Google Cloud resource name")
         try:
             handler = {
@@ -116,33 +118,50 @@ class GcpAdapter(InfrastructureAdapter):
         if i is None:
             return self._fail(req, f"unknown VM {req.target}")
         c = self.c
-        name = f"aips-block-{port}-{i.name}"[:63].rstrip("-")
+        name = f"aips-block-{port}-{i.name}"
+        if len(name) > 63:                               # keep long names apart after shortening them
+            name = f"{name[:54]}-{hashlib.sha256(name.encode()).hexdigest()[:8]}"
         body = {"name": name, "network": f"projects/{c.project}/global/networks/{i.network}",
                 "direction": "INGRESS", "priority": 100, "sourceRanges": ["0.0.0.0/0"],
                 "denied": [{"IPProtocol": "tcp", "ports": [str(port)]}],
+                # its own tag: the VM's existing tags are shared, and without a tag the rule covers the whole network
+                "targetTags": [name],
                 "description": f"AIPS: block unexpected port {port} on {i.name} (incident {req.incident_id})"}
-        if i.tags:
-            body["targetTags"] = list(i.tags)
-        self._op(c.post(f"{c.compute}/global/firewalls", body))
-        return self._ok(req, f"firewall rule {name} denies tcp:{port}", {"firewall": name})
+        self._ensure_rule(body)
+        self._retag(i.name, i.zone, add=name)
+        return self._ok(req, f"firewall rule {name} denies tcp:{port}",
+                        {"firewall": name, "vm": i.name, "zone": i.zone})
+
+    def _ensure_rule(self, body: dict[str, Any]) -> None:
+        url = f"{self.c.compute}/global/firewalls"
+        try:
+            self._op(self.c.post(url, body))
+        except GcpError as exc:
+            if exc.status != 409:
+                raise
+            have = self.c.get(f"{url}/{body['name']}")      # exists: fine if it is AIPS's own rule and in force
+            if (not managed_by_aips(have) or have.get("disabled")
+                    or firewall_config(have)["denied"] != firewall_config(body)["denied"]):
+                raise GcpError(409, f"a different rule named {body['name']} exists; a human must look at it") from exc
+
+    def _retag(self, vm: str, zone: str, add: str = "", remove: str = "") -> None:
+        url = f"{self.c.compute}/zones/{zone}/instances/{vm}"
+        cur = self.c.get(url).get("tags", {})
+        items = set(cur.get("items", [])) - {remove} | ({add} if add else set())
+        self._op(self.c.post(f"{url}/setTags", {"items": sorted(items), "fingerprint": cur.get("fingerprint", "")}))
 
     def _isolate(self, req: ActionRequest) -> ActionResult:
         i = self.topology.instances.get(req.target)
         if i is None:
             return self._fail(req, f"unknown VM {req.target}")
         c = self.c
-        existing = {r["name"] for r in self.topology.firewalls}
         for direction, rng in (("INGRESS", "sourceRanges"), ("EGRESS", "destinationRanges")):
             rule = f"aips-quarantine-{direction.lower()}-{i.network}"[:63]
-            if rule not in existing:
-                self._op(c.post(f"{c.compute}/global/firewalls", {
-                    "name": rule, "network": f"projects/{c.project}/global/networks/{i.network}",
-                    "direction": direction, "priority": 0, rng: ["0.0.0.0/0"], "targetTags": [QUARANTINE_TAG],
-                    "denied": [{"IPProtocol": "all"}], "description": "AIPS quarantine"}))
-        cur = c.get(f"{c.compute}/zones/{i.zone}/instances/{i.name}").get("tags", {})
-        items = sorted(set(cur.get("items", [])) | {QUARANTINE_TAG})
-        self._op(c.post(f"{c.compute}/zones/{i.zone}/instances/{i.name}/setTags",
-                        {"items": items, "fingerprint": cur.get("fingerprint", i.tag_fingerprint)}))
+            self._ensure_rule({
+                "name": rule, "network": f"projects/{c.project}/global/networks/{i.network}",
+                "direction": direction, "priority": 0, rng: ["0.0.0.0/0"], "targetTags": [QUARANTINE_TAG],
+                "denied": [{"IPProtocol": "all"}], "description": "AIPS quarantine"})
+        self._retag(i.name, i.zone, add=QUARANTINE_TAG)
         return self._ok(req, f"VM {i.name} quarantined (tag {QUARANTINE_TAG})", {"untag": i.name, "zone": i.zone})
 
     def _restore_firewall(self, req: ActionRequest) -> ActionResult:
@@ -198,7 +217,7 @@ class GcpAdapter(InfrastructureAdapter):
                 self.c.post(f"{IAM}/projects/-/serviceAccounts/{identity}:{verb}")
                 return True, f"service account {identity} {verb}d in Google Cloud IAM"
             return self._freeze_member(identity) if frozen else self._restore_member(identity)
-        except GcpError as exc:
+        except (GcpError, AuthError, OSError) as exc:
             return False, str(exc)
 
     # -- project IAM policy helpers --------------------------------------------------------------------
@@ -230,11 +249,11 @@ class GcpAdapter(InfrastructureAdapter):
                 b["members"] = [m for m in b.get("members", []) if m != member]
         pol["bindings"] = [b for b in pol.get("bindings", []) if b.get("members")]
         self._set_policy(pol)
-        self._removed_bindings[identity] = removed
+        self._removed_bindings[identity] = list(dict.fromkeys(self._removed_bindings.get(identity, []) + removed))
         return True, f"removed {member} from {len(removed)} project role(s): {', '.join(removed)}"
 
     def _restore_member(self, identity: str) -> tuple[bool, str]:
-        roles = self._removed_bindings.pop(identity, [])
+        roles = self._removed_bindings.get(identity, [])
         if not roles:
             return False, f"no saved role bindings to restore for {identity}"
         member = self._member(identity)
@@ -246,6 +265,7 @@ class GcpAdapter(InfrastructureAdapter):
             elif member not in b["members"]:
                 b["members"].append(member)
         self._set_policy(pol)
+        self._removed_bindings.pop(identity, None)           # only now: a failed restore can be tried again
         return True, f"restored {member} to {len(roles)} project role(s)"
 
     # -- reverting a contained identity's actions --------------------------------------------------------
@@ -322,15 +342,18 @@ class GcpAdapter(InfrastructureAdapter):
         c = self.c
         try:
             if "firewall" in rb:
-                self._op(c.delete(f"{c.compute}/global/firewalls/{rb['firewall']}"))
+                try:
+                    self._op(c.delete(f"{c.compute}/global/firewalls/{rb['firewall']}"))
+                except GcpError as exc:
+                    if exc.status != 404:                    # already gone is what we want
+                        raise
+                if "vm" in rb:
+                    self._retag(rb["vm"], rb["zone"], remove=rb["firewall"])
             elif "mig" in rb:
                 self._op(c.post(f"{c.compute}/zones/{rb['zone']}/instanceGroupManagers/{rb['mig']}/resize",
                                 size=rb["size"]))
             elif "untag" in rb:
-                cur = c.get(f"{c.compute}/zones/{rb['zone']}/instances/{rb['untag']}").get("tags", {})
-                self._op(c.post(f"{c.compute}/zones/{rb['zone']}/instances/{rb['untag']}/setTags",
-                                {"items": [t for t in cur.get("items", []) if t != QUARANTINE_TAG],
-                                 "fingerprint": cur.get("fingerprint", "")}))
+                self._retag(rb["untag"], rb["zone"], remove=QUARANTINE_TAG)
             elif "firewalls" in rb:
                 for name, prev in rb["firewalls"].items():
                     self._op(c.patch(f"{c.compute}/global/firewalls/{name}", prev))
@@ -341,14 +364,13 @@ class GcpAdapter(InfrastructureAdapter):
         return ActionResult(result.action_id, result.kind + ".rollback", result.target, True, "rolled back")
 
     def health(self, asset_id: str) -> bool | None:
-        t = self.topology
-        if asset_id in t.instances:
-            i = t.instances[asset_id]
-            try:
-                return self.c.get(f"{self.c.compute}/zones/{i.zone}/instances/{i.name}").get("status") == "RUNNING"
-            except GcpError:
+        try:
+            i = self.topology.instances.get(asset_id)
+            if i is None:
                 return None
-        return None
+            return self.c.get(f"{self.c.compute}/zones/{i.zone}/instances/{i.name}").get("status") == "RUNNING"
+        except (GcpError, AuthError, OSError):
+            return None                                      # unknown, which is not the same as down
 
 
 def _parse_rule(s: str) -> dict[str, Any]:

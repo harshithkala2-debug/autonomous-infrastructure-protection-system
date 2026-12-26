@@ -9,6 +9,6 @@ Copyright (C) 2026 harshithkala2-debug. Licensed under the GNU Affero General Pu
 (AGPL-3.0-only): see LICENSE.
 """
 
-__version__ = "1.8.1"
+__version__ = "1.9.0"
 
 __all__ = ["__version__"]

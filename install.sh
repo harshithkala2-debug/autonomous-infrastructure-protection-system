@@ -17,7 +17,7 @@ BIN="$HOME/.local/bin"
 
 echo "Installing AIPS..."
 PY=""
-for c in python3.13 python3.12 python3.11 python3 python; do
+for c in python3.14 python3.13 python3.12 python3.11 python3 python; do
   if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
     PY="$c"; break
   fi
@@ -38,7 +38,7 @@ if [ ! -x "$VENV/bin/python" ]; then
     exit 1
   fi
 fi
-"$VENV/bin/python" -m pip install --quiet --disable-pip-version-check --upgrade "$SOURCE" || {
+"$VENV/bin/python" -m pip install --quiet --disable-pip-version-check --upgrade --force-reinstall "$SOURCE" || {
   echo "Downloading AIPS failed. Check your internet connection and try again."; exit 1; }
 ln -sf "$VENV/bin/aips" "$BIN/aips"
 

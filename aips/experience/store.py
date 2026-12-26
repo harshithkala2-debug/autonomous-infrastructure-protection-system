@@ -193,7 +193,8 @@ class ExperienceStore:
         """Distinct incidents for this asset+signal since a timestamp."""
         with self._lock:
             return int(self._db.execute(
-                "SELECT COUNT(DISTINCT incident_id) FROM episodes WHERE asset=? AND signal=? AND started_at >= ?",
+                "SELECT COUNT(DISTINCT COALESCE(run_id, '') || ':' || incident_id) FROM episodes "
+                "WHERE asset=? AND signal=? AND started_at >= ?",      # incident ids restart in every run
                 (asset, signal, since)).fetchone()[0])
 
     def strategy_stats(self, signal: str, asset: str | None = None,
@@ -203,7 +204,7 @@ class ExperienceStore:
         with self._lock:
             rows = self._db.execute(
                 "SELECT strategy, asset, outcome, reward, started_at, ended_at FROM episodes "
-                "WHERE signal = ? AND outcome != 'handed_off' AND started_at >= ?",
+                "WHERE signal = ? AND outcome NOT IN ('handed_off', 'superseded') AND started_at >= ?",
                 (signal, since if since is not None else float("-inf"))).fetchall()
         out: dict[str, dict[str, float]] = {}
         for r in rows:
@@ -267,7 +268,7 @@ class ExperienceStore:
 
     def summary(self) -> dict[str, Any]:
         with self._lock:
-            n = self._db.execute("SELECT COUNT(*), COUNT(DISTINCT incident_id), COUNT(DISTINCT run_id) "
+            n = self._db.execute("SELECT COUNT(*), COUNT(DISTINCT COALESCE(run_id, '') || ':' || incident_id), COUNT(DISTINCT run_id) "
                                  "FROM episodes").fetchone()
             by = self._db.execute("SELECT outcome, COUNT(*) c FROM episodes GROUP BY outcome").fetchall()
             sig = self._db.execute("SELECT signal, COUNT(*) c FROM episodes GROUP BY signal ORDER BY c DESC "

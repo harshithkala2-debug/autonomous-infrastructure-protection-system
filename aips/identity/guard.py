@@ -386,7 +386,7 @@ class IdentityGuard:
         a = self.appeals[appeal_id]
         if a.status != AppealStatus.PENDING:
             raise ValueError(f"appeal {appeal_id} already {a.status.value}")
-        if reviewer == a.submitted_by:
+        if reviewer.strip().casefold() == a.submitted_by.strip().casefold():
             raise ValueError("an appeal must be reviewed by someone other than the submitter")
         a.reviewer, a.reviewed_at, a.note = reviewer, now, note
         if grant:

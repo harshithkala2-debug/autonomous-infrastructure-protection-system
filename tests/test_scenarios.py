@@ -407,9 +407,7 @@ class SupplyChainWormTests(Scenario):
         led.append("dev-bot", "agent.call", {"command": "git push origin main"})
         lines = p.read_text().splitlines()
         for name, new in (("edit", [lines[0].replace("pushed backdoor", "routine work")] + lines[1:]),
-                          ("delete", lines[1:])):
-            # cutting records off the END is not detected in 1.8.x; the signed head anchor that catches it is
-            # still in review (see SCENARIO_REPORT.md, "Honest limits")
+                          ("delete", lines[1:]), ("cut off the end", lines[:-1])):
             with self.subTest(name):
                 p.write_text("\n".join(new) + "\n")
                 self.assertFalse(AuditLedger.verify_file(p, key=b"k" * 32)[0], name)

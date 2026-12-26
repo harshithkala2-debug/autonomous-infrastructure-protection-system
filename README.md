@@ -62,10 +62,15 @@ aips start
 
 Full setup for Windows, macOS and Linux: [docs/SETUP.md](docs/SETUP.md).
 
-**New in 1.8.1: disaster scenario tests.** Three real-world disasters (wiping production and every backup, a
-poisoned email draining cloud keys and money, a supply-chain worm) were played end to end against AIPS. They found
-one real gap, a delete hidden inside inline Python that ran without a saved copy, which is fixed in this release.
-Report: [docs/SCENARIO_REPORT.md](docs/SCENARIO_REPORT.md).
+**New in 1.9: a full review of the code.** All the code that protects something was read line by line, and the bugs
+found were fixed, with 101 new tests. An agent can no longer switch AIPS off, home-folder wipes in disguise are blocked, commit
+messages no longer cause false alarms, and cutting records off the audit log is detected. Installing takes one line.
+If you have 1.8.1 or older, run the installer again to update. Details: [CHANGELOG.md](CHANGELOG.md).
+
+**1.8.1: disaster scenario tests.** Three real-world disasters (wiping production and every backup, a poisoned email
+draining cloud keys and money, a supply-chain worm) were played end to end against AIPS. They found one real gap, a
+delete hidden inside inline Python that ran without a saved copy, which was fixed. Report:
+[docs/SCENARIO_REPORT.md](docs/SCENARIO_REPORT.md).
 
 **New in 1.8: kernel confinement and full Python tracing.** On Linux (Landlock) and macOS (`sandbox-exec`), as
 on Windows (low integrity + Job Object), the kernel now stops **any** program in the sandbox, not just Python,
@@ -146,8 +151,8 @@ It puts the functions below into one coordinated control loop:
 The core has **zero runtime dependencies** (Python ≥ 3.11 standard library only). AES-GCM backup encryption is
 optional and uses `cryptography`.
 
-> **Status: v1.8.1.** The complete system is implemented and tested on Linux, Windows and macOS (Python 3.11
-> to 3.13): 245 tests, plus all 17 simulator scenarios on 20 random seeds in CI. Field tests so far:
+> **Status: v1.9.0.** The complete system is implemented and tested on Linux, Windows and macOS (Python 3.11
+> to 3.13): 364 tests, plus all 17 simulator scenarios on 20 random seeds in CI. Field tests so far:
 > * **Real Google Cloud project:** a staged service-account misuse was detected from the real audit log and the
 >   account disabled in IAM within 31 seconds, with 6 of 6 live safety tests passing. Everything the attacker
 >   created (account, key, role grant, including late log events) was reverted.
@@ -338,7 +343,7 @@ aips run --config examples/aips.toml        # starts in dry_run = true
   ingestion, baselines, audit verification and Prometheus `/metrics`. See
   [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
 * **Intel**: `aips intel assess --config examples/aips.toml` (add `--offline` to use the bundled fixtures).
-* **Backups**: `aips backup snapshot|replicate|verify|drill|restore|prune|status --config ...`
+* **Backups**: `aips backup snapshot|replicate|verify|drill|restore|prune|resume|status --config ...`
 * **Audit**: `aips audit verify runtime/aips-data/audit.jsonl --key-env AIPS_AUDIT_KEY`
 * **Docker**: `docker build -t aips . && docker run -v $PWD/examples:/config -e AIPS_API_TOKEN=... aips`
 

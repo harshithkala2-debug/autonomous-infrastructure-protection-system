@@ -15,6 +15,7 @@ Sources included:
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import shutil
@@ -24,6 +25,10 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from .. import __version__
+
+MAX_READ = 16 * 1024 * 1024         # per file and cycle; the rest is read in the next cycles
 
 
 @dataclass
@@ -109,7 +114,8 @@ class HostTelemetrySource(TelemetrySource):
     def _ports(self) -> list[int] | None:
         import subprocess
         try:
-            cp = subprocess.run(["netstat", "-an"], capture_output=True, text=True, timeout=10, check=False)
+            cp = subprocess.run(["netstat", "-an"], capture_output=True, text=True, errors="replace", timeout=10,
+                                check=False)
         except (OSError, subprocess.TimeoutExpired):
             return None
         return self.parse_netstat(cp.stdout) if cp.returncode == 0 else None
@@ -125,12 +131,17 @@ class HostTelemetrySource(TelemetrySource):
             elif spec["type"] == "http":
                 if not str(spec["url"]).startswith(("http://", "https://")):
                     raise ValueError("probe URL must be http:// or https://")
-                req = urllib.request.Request(spec["url"], headers={"User-Agent": "aips-probe/1.0"})
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310 - operator configured
-                    ok = resp.status == int(spec.get("expect", 200))
+                req = urllib.request.Request(spec["url"], headers={"User-Agent": f"aips-probe/{__version__}"})
+                try:
+                    with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310 - operator configured
+                        code = resp.status
+                except urllib.error.HTTPError as exc:       # a 401 or 503 is an answer, and may be the expected one
+                    code = exc.code
+                    exc.close()
+                ok = code == int(spec.get("expect", 200))
             else:
                 ok = False
-        except (OSError, urllib.error.URLError, ValueError):
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
             ok = False
         return ok, (time.perf_counter() - t0) * 1000.0
 
@@ -139,7 +150,8 @@ class HostTelemetrySource(TelemetrySource):
         for p in self.disk_paths:
             try:
                 du = shutil.disk_usage(p)
-                obs.metrics.append(MetricSample(self.asset_id, "disk_used_pct", 100.0 * du.used / du.total, now))
+                if du.total:
+                    obs.metrics.append(MetricSample(self.asset_id, "disk_used_pct", 100.0 * du.used / du.total, now))
             except OSError:
                 pass
         if hasattr(os, "getloadavg"):
@@ -182,32 +194,53 @@ class JsonlTelemetrySource(TelemetrySource):
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self._offset = 0
+        self._inode: int | None = None
+        self.skipped = 0
 
     def collect(self, now: float) -> Observation:
         obs = Observation(ts=now)
         if not self.path.exists():
             return obs
-        with self.path.open("r", encoding="utf-8") as fh:
+        with self.path.open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            if st.st_size < self._offset or (self._inode is not None and st.st_ino != self._inode):
+                self._offset = 0                          # truncated or rotated: start on the new file
+            self._inode = st.st_ino
             fh.seek(self._offset)
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                t = rec.get("type")
-                ts = float(rec.get("ts", now))
-                if t == "metric":
-                    obs.metrics.append(MetricSample(rec["asset"], rec["metric"], float(rec["value"]), ts))
-                elif t == "service":
-                    obs.service_up[rec["asset"]] = bool(rec["up"])
-                elif t == "config":
-                    obs.configs[rec["asset"]] = dict(rec["config"])
-                elif t == "ports":
-                    obs.open_ports[rec["asset"]] = [int(p) for p in rec["ports"]]
-                else:
-                    obs.events.append(rec)
-            self._offset = fh.tell()
+            data = fh.read(MAX_READ)
+        complete = data.rfind(b"\n") + 1
+        tail = data[complete:]
+        if tail and (len(data) == MAX_READ and not complete or self._is_record(tail)):
+            complete = len(data)                          # a whole last line without a newline, or an endless one
+        # otherwise the writer is still in the middle of that line: read it next time
+        self._offset += complete
+        for raw in data[:complete].splitlines():
+            if not raw.strip():
+                continue
+            try:
+                self._add(obs, json.loads(raw.decode("utf-8", "replace").lstrip("\ufeff")), now)
+            except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+                self.skipped += 1                         # one bad line must not lose the others
         return obs
+
+    @staticmethod
+    def _is_record(raw: bytes) -> bool:
+        try:
+            return isinstance(json.loads(raw), dict)
+        except (ValueError, RecursionError):
+            return False
+
+    @staticmethod
+    def _add(obs: Observation, rec: dict[str, Any], now: float) -> None:
+        t = rec.get("type")
+        ts = float(rec.get("ts", now))
+        if t == "metric":
+            obs.metrics.append(MetricSample(rec["asset"], rec["metric"], float(rec["value"]), ts))
+        elif t == "service":
+            obs.service_up[rec["asset"]] = bool(rec["up"])
+        elif t == "config":
+            obs.configs[rec["asset"]] = dict(rec["config"])
+        elif t == "ports":
+            obs.open_ports[rec["asset"]] = [int(p) for p in rec["ports"]]
+        else:
+            obs.events.append(rec)

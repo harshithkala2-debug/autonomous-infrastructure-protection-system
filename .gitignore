@@ -14,6 +14,7 @@ htmlcov/
 examples/runtime/
 aips-data/
 *.jsonl
+*.jsonl.*
 
 # local secrets
 .env

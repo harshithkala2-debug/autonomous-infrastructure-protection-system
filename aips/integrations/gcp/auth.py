@@ -49,6 +49,9 @@ class TokenProvider:
             self._expiry = time.time() + ttl
         return self._token
 
+    def invalidate(self) -> None:
+        self._token = None
+
 
 class StaticToken(TokenProvider):
     name = "env"
@@ -144,6 +147,11 @@ class ChainToken(TokenProvider):
         super().__init__()
         self.providers = providers
         self.used: str | None = None
+
+    def invalidate(self) -> None:
+        super().invalidate()
+        for p in self.providers:
+            p.invalidate()
 
     def _fetch(self) -> tuple[str, float]:
         errors = []

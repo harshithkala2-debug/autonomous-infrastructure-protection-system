@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import threading
@@ -30,6 +31,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..backup.store import atomic_write
+
+log = logging.getLogger("aips.web")
 HEADER = "X-AIPS-"
 ROLES = {"client", "sandbox", "storage", "observer"}
 
@@ -74,14 +78,11 @@ class Credential:
         expect = hmac.new(bytes.fromhex(self.key),
                           _canon("resp", self.domain, self.node, self.epoch, 0.0, request_nonce, str(status), "",
                                  body), hashlib.sha256).hexdigest()
-        if not sig or not hmac.compare_digest(sig, expect):
+        if not sig or not hmac.compare_digest(sig.encode(), expect.encode()):
             raise TrustError("bad_response", "response is not signed by this node's trust domain (impostor hub?)")
 
     def save(self, path: str | Path) -> None:
-        p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(self.__dict__, indent=2), encoding="utf-8")
-        _private(p)
+        atomic_write(Path(path), json.dumps(self.__dict__, indent=2).encode())      # private from the first byte
 
     @classmethod
     def load(cls, path: str | Path) -> "Credential":
@@ -109,8 +110,9 @@ class TrustDomain:
     path: str | None = None
 
     def __post_init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._nonces: dict[str, float] = {}
+        self._seen: tuple[int, int, int] | None = self._stamp()
 
     # -- lifecycle -----------------------------------------------------------------------------------
     @classmethod
@@ -125,17 +127,41 @@ class TrustDomain:
         members = {k: Member(**v) for k, v in raw.pop("members", {}).items()}
         return cls(members=members, path=str(path), **raw)
 
+    def _stamp(self) -> tuple[int, int, int] | None:
+        try:
+            st = os.stat(self.path) if self.path else None
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size, st.st_ino) if st else None
+
+    def refresh(self) -> None:
+        """Pick up what another process changed: ``aips web revoke`` must reach a hub that is already running,
+        and the hub must not write its older member list over it."""
+        with self._lock:
+            stamp = self._stamp()
+            if stamp is None or stamp == self._seen:
+                return
+            try:
+                raw = json.loads(Path(self.path or "").read_text(encoding="utf-8"))
+                members = {k: Member(**v) for k, v in raw["members"].items()}
+                same = hmac.compare_digest(str(raw["secret"]).encode(), self.secret.encode())
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                log.error("trust domain file cannot be read (%s); keeping the members already loaded", exc)
+                return
+            self._seen = stamp
+            if same:
+                self.members = members
+            else:                                    # `aips web init --force`: this process belongs to the old domain
+                log.error("the trust domain was replaced; restart this process")
+                self.members, self.path = {}, None
+
     def save(self) -> None:
         if not self.path:
             return
-        p = Path(self.path)
-        p.parent.mkdir(parents=True, exist_ok=True)
         data = {"domain": self.domain, "secret": self.secret, "skew_s": self.skew_s,
                 "members": {k: vars(m) for k, m in self.members.items()}}
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        os.replace(tmp, p)
-        _private(p)
+        atomic_write(Path(self.path), json.dumps(data, indent=2).encode())
+        self._seen = self._stamp()
 
     def _key(self, node: str, epoch: int) -> bytes:
         return hmac.new(bytes.fromhex(self.secret), f"aips-web|{self.domain}|{node}|{epoch}".encode(),
@@ -146,6 +172,7 @@ class TrustDomain:
         if bad:
             raise ValueError(f"unknown role(s): {', '.join(sorted(bad))}; allowed: {', '.join(sorted(ROLES))}")
         with self._lock:
+            self.refresh()
             m = self.members.get(node)
             epoch = (m.epoch + 1) if m else 1        # re-issuing always invalidates the previous credential
             self.members[node] = Member(node, sorted(set(roles)), epoch, False, time.time(), note)
@@ -154,6 +181,7 @@ class TrustDomain:
 
     def revoke(self, node: str) -> bool:
         with self._lock:
+            self.refresh()
             m = self.members.get(node)
             if not m:
                 return False
@@ -163,6 +191,7 @@ class TrustDomain:
         return True
 
     def roles(self, node: str) -> list[str]:
+        self.refresh()
         m = self.members.get(node)
         return [] if not m or m.revoked else list(m.roles)
 
@@ -173,6 +202,7 @@ class TrustDomain:
         domain, node = _get(headers, "Domain"), _get(headers, "Node")
         if domain != self.domain:
             raise TrustError("unknown_domain", "request is not from this trust domain")
+        self.refresh()
         m = self.members.get(node or "")
         if m is None:
             raise TrustError("unknown_node", "node is not a member of this trust domain")
@@ -185,13 +215,13 @@ class TrustDomain:
         nonce, sig = _get(headers, "Nonce") or "", _get(headers, "Sig") or ""
         if epoch != m.epoch:
             raise TrustError("stale_credential", f"credential epoch {epoch} is no longer valid")
-        if abs(now - ts) > self.skew_s:
+        if not abs(now - ts) <= self.skew_s:             # written so that NaN is refused too
             raise TrustError("clock_skew", f"timestamp outside the {self.skew_s:.0f}s window")
         if not (16 <= len(nonce) <= 64):
             raise TrustError("malformed", "bad nonce")
         expect = hmac.new(self._key(m.node, epoch), _canon("req", domain, m.node, epoch, ts, nonce, method, path, body),
                           hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig, expect):
+        if not hmac.compare_digest(sig.encode(), expect.encode()):
             raise TrustError("bad_signature", "signature does not match (forged or tampered request)")
         with self._lock:
             cutoff = now - 2 * self.skew_s
@@ -221,10 +251,3 @@ def _get(headers: dict[str, str], name: str) -> str | None:
         if k.lower() == want:
             return v
     return None
-
-
-def _private(p: Path) -> None:
-    try:
-        os.chmod(p, 0o600)
-    except OSError:  # pragma: no cover - Windows ignores POSIX modes
-        pass

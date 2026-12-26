@@ -86,6 +86,9 @@ class Inventory:
     def __iter__(self):
         return iter(self._assets.values())
 
+    def __bool__(self) -> bool:
+        return True          # an empty inventory is still an inventory
+
     def __len__(self) -> int:
         return len(self._assets)
 

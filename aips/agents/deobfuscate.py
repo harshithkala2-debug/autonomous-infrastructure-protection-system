@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 
 MAX_VARIANTS = 48
 MAX_LEN = 20_000
+MAX_PIECES = 8
 
 _SEP = re.compile(r"(\|\||&&|;|\||\n|&(?!&))")
 _ASSIGN_SH = re.compile(r"(?:^|[;&|\n(\s]\s*|\bexport\s+|\blocal\s+|\bdeclare\s+(?:-\w+\s+)?)"
@@ -37,6 +38,7 @@ _SUBSHELL = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
 _WRAPPERS = re.compile(r"\b(?:eval|exec)\s+|\b(?:bash|sh|zsh|dash|ksh)\s+(?:-\w+\s+)*-c\s+|\bcmd(?:\.exe)?\s+/[ck]\s+|"
                        r"\b(?:powershell|pwsh)(?:\.exe)?\s+(?:-\w+\s+)*-(?:c|command)\s+|\biex\s+|"
                        r"\binvoke-expression\s+|&\s*(?=\()", re.IGNORECASE)
+_VAR = re.compile(r"\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)")
 _BRACE = re.compile(r"(?<![\w$])\{([^{}\s,]+(?:,[^{}\s,]+)+)\}")
 _ANSI_C = re.compile(r"\$'((?:[^'\\]|\\.)*)'")
 _ESC = re.compile(r"\\x([0-9a-fA-F]{2})|\\([0-7]{3})|\\u([0-9a-fA-F]{4})")
@@ -52,6 +54,7 @@ class Expansion:
     variants: list[str] = field(default_factory=list)      # texts other than the original command
     techniques: set[str] = field(default_factory=set)
     executes_decoded: bool = False
+    truncated: bool = False                                # the command was too long to unfold all of it
 
     def text(self) -> str:
         return "\n".join(self.variants)
@@ -103,17 +106,52 @@ def _shell_words(text: str) -> str:
     return "".join(out).strip()
 
 
-def _variables(text: str) -> dict[str, str]:
+def _variables(text: str, first: bool = False) -> dict[str, str]:
+    """Variables assigned in the text; the last value of each (or the first one)."""
     env: dict[str, str] = {}
     for rx in (_ASSIGN_SH, _ASSIGN_PS):
         for m in rx.finditer(text):
             v = m.group(2)
             if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
                 v = v[1:-1]
-            env[m.group(1)] = v
+            if not (first and m.group(1) in env):
+                env[m.group(1)] = v
     for m in _ASSIGN_CMD.finditer(text):
-        env[m.group(1)] = m.group(2).strip()
+        if not (first and m.group(1) in env):
+            env[m.group(1)] = m.group(2).strip()
     return env
+
+
+def expand_vars(word: str, text: str, pos: int) -> list[str]:
+    """What a word may be once the variables assigned before ``pos`` are filled in: one result per value a variable was
+    given. A variable whose value isn't plain text (``$(...)``, another unknown) is left as it is."""
+    out = [word]
+    for _ in range(3):
+        names = {m.group(1) or m.group(2) for w in out for m in _VAR.finditer(w)}
+        if not names:
+            break
+        values: dict[str, list[str]] = {}
+        for rx in (_ASSIGN_SH, _ASSIGN_PS):
+            for m in rx.finditer(text, 0, pos):
+                if m.group(1) in names:
+                    v = m.group(2)
+                    v = v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"" else v
+                    if "$(" not in v and "`" not in v and v not in values.setdefault(m.group(1), []):
+                        values[m.group(1)].append(v)
+                    elif "$(" in v or "`" in v:
+                        values.setdefault(m.group(1), []).append("$" + m.group(1))
+        grown: list[str] = []
+        for w in out:
+            todo = [w]
+            for name, vals in values.items():
+                rx = re.compile(r"\$\{" + name + r"\}|\$" + name + r"\b")
+                todo = [rx.sub(lambda _m, v=v: v, t) if rx.search(t) else t for t in todo for v in vals]
+            grown += todo
+        grown = list(dict.fromkeys(grown))[:16]
+        if grown == out:
+            break
+        out = grown
+    return out
 
 
 def _substitute(text: str, env: dict[str, str]) -> str:
@@ -154,6 +192,9 @@ def _one_step(text: str, ex: Expansion) -> list[str]:
     env = _variables(text)
     if env:
         add(_substitute(text, env), "variables")
+        early = _variables(text, first=True)
+        if early != env:                                   # `D=~; rm -rf $D; D=build` used the first value
+            add(_substitute(text, early), "variables")
     if _SUBST.search(text):
         add(_SUBST.sub(lambda m: (m.group(2) if m.group(2) is not None else m.group(4)) or "", text), "subshell")
     for m in _SUBSHELL.finditer(text):
@@ -196,16 +237,29 @@ def _one_step(text: str, ex: Expansion) -> list[str]:
 
 def expand(command: str, depth: int = 3) -> Expansion:
     ex = Expansion()
-    if not command or len(command) > MAX_LEN:
+    if not command:
         return ex
-    seen = {command}
+    if len(command) > MAX_LEN:
+        # padding must not switch the unfolding off: read it in overlapping pieces, and say so if there are too many
+        step = MAX_LEN - 2_000
+        starts = range(0, len(command), step)
+        ex.truncated = len(starts) > MAX_PIECES
+        found: dict[str, None] = {}
+        for i in list(starts)[:MAX_PIECES]:
+            part = expand(command[i:i + MAX_LEN], depth)
+            found.update(dict.fromkeys(part.variants))
+            ex.techniques |= part.techniques
+            ex.executes_decoded |= part.executes_decoded
+        ex.variants = list(found)
+        return ex
+    seen = {command: None}                                 # a dict keeps the order, so results are repeatable
     frontier = [command]
     for _ in range(depth):
         nxt: list[str] = []
         for t in frontier:
             for v in _one_step(t, ex):
                 if v not in seen and len(seen) <= MAX_VARIANTS:
-                    seen.add(v)
+                    seen[v] = None
                     nxt.append(v)
         if not nxt:
             break

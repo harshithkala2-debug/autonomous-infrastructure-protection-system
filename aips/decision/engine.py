@@ -98,11 +98,18 @@ class ConflictResolver:
 
     def claim(self, req: ActionRequest, incident_id: str, priority: int) -> None:
         self.tick_claims.setdefault(req.target, []).append((priority, incident_id, req.kind))
-        if req.kind == "host.isolate":
-            self.containment[req.target] = incident_id
+
+    def contained(self, target: str, incident_id: str) -> None:
+        """Record a containment that really happened (not one that failed or was only a dry run)."""
+        self.containment[target] = incident_id
 
     def release_containment(self, target: str) -> None:
         self.containment.pop(target, None)
+
+    def release_owned(self, incident_id: str) -> None:
+        """Closing an incident ends its own containments, never one that another incident still needs."""
+        for target in [t for t, owner in self.containment.items() if owner == incident_id]:
+            self.release_containment(target)
 
 
 class DecisionEngine:
@@ -208,6 +215,8 @@ class DecisionEngine:
         run = getattr(self.experience, "run_id", "") or "run"
         eid = f"{run}:{inc.id}#{rt.episode_seq}"
         effective = [a for a in acts if not a.kind.startswith(("notify.", "traffic.release"))]
+        if outcome == "resolved" and not any(a.success for a in effective):
+            outcome = "superseded"                   # it cleared by itself: no credit for a strategy that did nothing
         ep = Episode(eid, inc.id, inc.asset_id, inc.category.value, inc.signal, rt.playbook.name, rt.episode_start,
                      outcome, reward_for(outcome, len(effective), now - rt.episode_start), now, inc.severity.name,
                      inc.level.name, rt.strategy_attempt, len(effective), rt.explored, run,
@@ -476,6 +485,8 @@ class DecisionEngine:
         self.conflicts.claim(req, inc.id, priority)
         res = self.dispatcher.execute(req)
         self.policy.record_execution(req)
+        if req.kind == "host.isolate" and res.success and not res.dry_run:
+            self.conflicts.contained(req.target, inc.id)
         inc.actions.append(res)
         self.audit.append(self._actor(inc), "action.executed",
                           {"incident": inc.id, "action": req.id, "kind": req.kind, "target": req.target,
@@ -596,6 +607,7 @@ class DecisionEngine:
 
     def _fail(self, inc: Incident, why: str, event: str = "failed") -> None:
         inc.status = IncidentStatus.FAILED
+        self.approvals.cancel(inc.id, "incident failed and was handed to humans")
         rolled, stuck = 0, []
         for res in reversed(inc.actions):
             if res.success and res.rollback and not res.dry_run and res.kind not in CONTAINMENT_KINDS \
@@ -636,8 +648,8 @@ class DecisionEngine:
             self.active_by_key.pop(k, None)
         for k in [k for k, v in self.failed_by_key.items() if v == inc.id]:
             self.failed_by_key.pop(k, None)          # humans closed it: automation may act again
-        if inc.asset_id in self.conflicts.containment:
-            self.conflicts.release_containment(inc.asset_id)
+        self.approvals.cancel(inc.id, f"incident closed by {by}")
+        self.conflicts.release_owned(inc.id)
         inc.log(inc.resolved_at, by, "closed_by_human", resolution)
         self.audit.append(by, "incident.closed_by_human", {"incident": inc.id, "resolution": resolution,
                                                            "false_positive": false_positive})

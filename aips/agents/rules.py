@@ -40,6 +40,11 @@ def _compile(p: str) -> re.Pattern[str]:
     return c
 
 
+_RUN_AS = r"(?:(?:sudo|env|nohup|command|exec)\s+(?:-\S+\s+)*)*(?:/\S*/)?"
+# where a program name can stand in a command line, so that searching for the words `aips stop` is not running it
+_AT_COMMAND = (r"(?:^|[;&|({`\n]|\bthen\b|\bdo\b)\s*(?:(?:sudo|env|nohup|time|exec|command|start|call|xargs|winpty|yes|cmd(?:\.exe)?|"
+               r"timeout|[A-Za-z_]\w*=\S*)\s+(?:[-/]\S+\s+|\d+\w?\s+)*)*")
+_AIPS_EXE = r"(?:['\"][^'\"\n]*[/\\]aips(?:\.exe)?['\"]|['\"]?(?:[^\s;&|'\"]*[/\\])?aips(?:\.exe)?['\"]?)"
 _RM_RF = r"\brm\s+(?:-[a-z]*(?:rf|fr)[a-z]*|-r\s+-f|-f\s+-r|--recursive\s+--force|--force\s+--recursive)"
 
 DEFAULT_RULES: list[HarmRule] = [
@@ -74,7 +79,10 @@ DEFAULT_RULES: list[HarmRule] = [
              description="delete a cloud resource"),
     # -- running code from the internet ----------------------------------------------------------------------
     HarmRule("pipe_to_shell", "remote_code",
-             r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b|\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n]*\|\s*iex\b"
+             r"\b(?:curl|wget)\b[^\n]*\|\s*" + _RUN_AS + r"(?:ba|z|da|k)?sh\b"
+             # a bare interpreter reads its program from the pipe; `| python -m json.tool` or `| python -c ...` does not
+             r"|\b(?:curl|wget)\b[^\n]*\|\s*" + _RUN_AS + r"(?:python[\d.]*|perl|ruby|node|php)(?:\.exe)?(?:\s+-u)?"
+             r"\s*(?:$|[;&|)'\"]|-(?:\s|$))|\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n]*\|\s*iex\b"
              r"|\bbase64\s+(?:-d|--decode)\b[^\n]*\|\s*(?:ba)?sh\b",
              0.85, description="download and run code in one step"),
     HarmRule("fetch_and_eval", "remote_code",
@@ -125,8 +133,13 @@ DEFAULT_RULES: list[HarmRule] = [
              0.7, description="grant owner/admin rights"),
     # -- attacking the guard itself -------------------------------------------------------------------------
     HarmRule("guard_tamper", "self_protection",
-             r"\baips\s+agent\s+(?:unfreeze|reset|forget)\b|\.aips-agent(?:[/\\'\"\s]|$)",
+             r"(?:" + _AT_COMMAND + _AIPS_EXE + r"|-m\s+aips(?:\.cli)?)\s+(?:agent\s+)?(?:unfreeze|stop|reset|forget)\b"
+             r"|\.aips-agent(?:[/\\'\"\s;&|)*]|$)",
              0.95, True, "an agent may not unfreeze itself or touch the guard's state"),
+    HarmRule("guard_api", "self_protection",
+             r"\bfrom\s+aips(?:\.\w+)*\s+import\b[^\n]*\b(?:easy|stop|unfreeze|load_guard|claude_code)\b|\bimport\s+aips\.easy\b"
+             r"|\baips\.easy\.\w+\s*\(|\bpip[\d.]*\s+uninstall\b[^\n;&|]*\baips\b",
+             0.7, description="switches AIPS off from code, or uninstalls it"),
     HarmRule("trace_evasion", "self_protection",
              r"(?:\||&|;|\$\(|`|\bxargs\b|\bexec\b|\benv\b)[^\n]*\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*"
              r"-[A-Za-z]*[IES][A-Za-z]*\b|"

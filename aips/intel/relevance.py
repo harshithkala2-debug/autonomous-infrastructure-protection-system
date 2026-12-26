@@ -26,6 +26,7 @@ from ..core.models import Category, Evidence, Finding, Severity
 from ..telemetry.inventory import Inventory, normalize_product
 from .models import DEFAULT_RELIABILITY, Advisory, IncidentReport
 from .patterns import EnvContext, extract_patterns
+from .versions import Version
 
 
 def cvss_to_severity(score: float | None) -> Severity:
@@ -64,7 +65,7 @@ class RelevanceEngine:
     def __init__(self, inventory: Inventory, reliability: dict[str, float] | None = None):
         self.inventory = inventory
         self.reliability = reliability or DEFAULT_RELIABILITY
-        self._seen: set[tuple[str, str, str]] = set()
+        self._seen: set[tuple[str, ...]] = set()
 
     def _vendor_ok(self, adv_vendor: str, sw_vendor: str) -> bool:
         if not adv_vendor or not sw_vendor:
@@ -82,15 +83,20 @@ class RelevanceEngine:
                         continue
                     if prod.ecosystem and sw.ecosystem and prod.ecosystem.lower() != sw.ecosystem.lower():
                         continue
-                    has_data = bool(prod.ranges or prod.versions)
-                    in_range = (sw.version in prod.versions) or any(r.contains(sw.version) for r in prod.ranges)
-                    fixed = next((f for f in prod.fixed_versions), None)
+                    has_data = bool(prod.ranges or prod.versions) and any(c.isdigit() for c in sw.version)
+                    inside = [r for r in prod.ranges if has_data and r.contains(sw.version)]
+                    in_range = bool(inside) or sw.version in prod.versions
+                    # the fix for the branch that is installed, not the first branch the advisory lists
+                    fixed = next((r.fixed for r in inside if r.fixed), None)
+                    if fixed is None and prod.fixed_versions:
+                        newer = [f for f in prod.fixed_versions if has_data and Version(f) > Version(sw.version)]
+                        fixed = min(newer, key=Version) if newer else prod.fixed_versions[0]
                     if has_data and not in_range:
                         rep.matches.append(MatchRecord(adv.id, asset.id, sw.name, sw.version, "not_affected", fixed))
                         continue
                     status = "confirmed" if in_range else "possible"
                     rep.matches.append(MatchRecord(adv.id, asset.id, sw.name, sw.version, status, fixed))
-                    key = (adv.id, asset.id, sw.name)
+                    key = (adv.id, asset.id, sw.name, sw.version, status)      # an upgrade or new data counts anew
                     if key in self._seen:
                         continue
                     self._seen.add(key)
@@ -105,7 +111,7 @@ class RelevanceEngine:
                         sev, conf = Severity.LOW, 0.5 * weight
                     reasons = [f"{sw.name} {sw.version} on {asset.id}"
                                + (" is within the affected range" if in_range else
-                                  " matches the product; version range not published - confirm manually")]
+                                  " matches the product; installed version could not be compared - confirm manually")]
                     if adv.known_exploited:
                         reasons.append("listed in CISA Known Exploited Vulnerabilities")
                     if adv.ransomware_use:

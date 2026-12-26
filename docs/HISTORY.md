@@ -93,13 +93,25 @@ before any code existed. It sets out the architecture that every later version b
 |---|---|
 | Decided to relicense AIPS from MIT to the GNU Affero General Public License v3.0, so that changed versions, including ones run as a service, stay open. | Replaced the license text with the official AGPL-3.0 from gnu.org and updated the package metadata, README, contributing guide and changelog. |
 
+## 12 December: simple install and fewer false alarms
+
+| Author | Claude |
+|---|---|
+| Directed that AIPS must be simple to start, not technical, and tried it on the author's own machine: installed it, froze an agent and unfroze it. Asked whether the questions AIPS kept asking were justified. | Built the one-line installers and `aips start` / `status` / `unfreeze` / `stop`. Traced the needless questions to real bugs (copies counted as changes outside the project, `mktemp` folders) and fixed them. |
+
+## 26 December: full code review (1.9.0)
+
+| Author | Claude |
+|---|---|
+| Directed a detailed check of the whole code, that every bug found be fixed, that anything outdated be updated, and that a new version be released. | Read the code line by line except the demo and scenario scripts, fixed the confirmed bugs and wrote 101 regression tests. Corrected its own earlier advice: running the installer again did not update an existing copy; now it does. |
+
 ---
 
 ## Summary
 
 | Author | Claude |
 |---|---|
-| Concept and architecture (the concept document) | Source code (about 16,000 lines of Python) and automated tests (245) |
+| Concept and architecture (the concept document) | Source code (about 18,000 lines of Python) and automated tests (364) |
 | Product direction for every release: the layer mesh, experience, strategy exploration, Google Cloud, AI agent protection, the AIPS web, the hybrid sandbox and machine learning | Turning each specification into a working, tested implementation |
 | Design decisions and trade-offs | Simulator, benchmark and live test execution, with recorded evidence |
 | Accounts, access, approvals and the decision to publish | Documentation and the field test reports |

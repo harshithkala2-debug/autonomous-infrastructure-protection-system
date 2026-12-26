@@ -213,6 +213,7 @@ class Approval:
     created_at: float
     approvals_required: int = 1
     approvers: list[str] = field(default_factory=list)
+    rejected_by: str | None = None
     status: ApprovalStatus = ApprovalStatus.PENDING
     decided_at: float | None = None
     note: str = ""
@@ -281,8 +282,18 @@ class ApprovalQueue:
             if a.status != ApprovalStatus.PENDING:
                 raise ValueError(f"approval {approval_id} is {a.status.value}")
             a.status, a.decided_at, a.note = ApprovalStatus.REJECTED, self.clock.now(), note
-            a.approvers.append(approver)
+            a.rejected_by = approver
             return a
+
+    def cancel(self, incident_id: str, note: str) -> list[Approval]:
+        """Withdraw what is still waiting for an incident that is over: a late yes must not change anything."""
+        out = []
+        with self._lock:
+            for a in self._items.values():
+                if a.status == ApprovalStatus.PENDING and a.request.incident_id == incident_id:
+                    a.status, a.decided_at, a.note = ApprovalStatus.EXPIRED, self.clock.now(), note
+                    out.append(a)
+        return out
 
 
 def _approver(name: Any) -> str:
