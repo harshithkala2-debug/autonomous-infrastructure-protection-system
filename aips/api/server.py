@@ -2,8 +2,15 @@
 
 Authentication: ``Authorization: Bearer <token>`` (constant-time compare).
 ``GET /health`` is unauthenticated for load-balancer probes; everything else
-requires the token. Human identities for approvals / appeals are passed in
-the request body and recorded in the audit ledger.
+requires a token.
+
+There are two kinds of token. The *shared* token is for programs: it reads,
+reports events and findings, asks about agent calls and can engage the kill
+switch. A *personal* token (``[api.people]``) belongs to one human: decisions
+made with it are recorded under that person's name, whatever the body says.
+Once people are configured, decisions need a personal token. Without them the
+shared token may decide too, but it counts as one person: it can't give both
+approvals of the two-person rule.
 
 Endpoints::
 
@@ -46,6 +53,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from ..agents.guard import ToolCall
+from ..core.policy import person
 from ..core.models import Category, Evidence, Finding, IncidentStatus, Severity, to_jsonable
 from ..identity.guard import AccessEvent
 from ..orchestrator import AIPS
@@ -64,6 +72,7 @@ TEXT_FIELDS = {"by", "resolution", "approver", "note", "reason", "identity_id", 
                "session_id", "asset", "title", "description", "signal", "source", "category", "submitted_by", "reviewer",
                "allow_action", "allow_resource", "approved_by", "target", "capability", "agent", "tool", "session",
                "cwd", "call_id"}
+NAME_FIELDS = {"by", "approver", "reviewer", "approved_by", "submitted_by"}
 BOOL_FIELDS = {"engaged", "false_positive", "grant", "success"}
 
 
@@ -86,8 +95,31 @@ def _encode(payload: Any) -> bytes:
     return json.dumps(to_jsonable(payload), default=str).encode()
 
 
-def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTPRequestHandler]:
+def check_people(token: str, people: dict[str, str]) -> dict[str, str]:
+    """Personal tokens by normalised name. ValueError if two people could be one, or one could be two."""
+    out: dict[str, str] = {}
+    for name, own in people.items():
+        who = person(name)
+        if who in out:
+            raise ValueError(f"'{name}' is listed twice in [api.people]")
+        if not own or len(own) < 16:
+            raise ValueError(f"the personal token of {who} must be at least 16 characters")
+        if own == token or own in out.values():
+            raise ValueError(f"the token of {who} is also used by someone else; everyone needs their own")
+        out[who] = own
+    return out
+
+
+def make_handler(aips: AIPS, token: str, lock: threading.RLock,
+                 people: dict[str, str] | None = None) -> type[BaseHTTPRequestHandler]:
+    people = check_people(token, people or {})
+    human_only: set[Callable[..., Any]] = set()
     routes: list[tuple[str, str, Callable[..., Any]]] = []
+
+    def human(fn):
+        """A decision only a person may make."""
+        human_only.add(fn)
+        return fn
 
     def route(method: str, pattern: str):
         def deco(fn):
@@ -144,11 +176,12 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
         return aips.incident_view(id)
 
     @route("POST", "/incidents/{id}/close")
+    @human
     def close(q, b, id):
         need(b, "by", "resolution")
         if id not in aips.engine.incidents:
             raise ApiError(404, "incident not found")
-        inc = aips.engine.close_human_incident(id, b["by"], b["resolution"], bool(b.get("false_positive")))
+        inc = aips.close_incident(id, b["by"], b["resolution"], bool(b.get("false_positive")))
         return {"id": inc.id, "status": inc.status.value}
 
     @route("GET", "/approvals")
@@ -159,11 +192,17 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
                 for a in aips.approvals.pending()]
 
     @route("POST", "/approvals/{id}/approve")
+    @human
     def approve(q, b, id):
         need(b, "approver")
+        ap = aips.approvals.get(id)
+        if not people and ap is not None and ap.approvals_required > 1 and ap.approvers:
+            raise ApiError(403, "this needs a second person, and everybody uses the same token: give each person their "
+                                "own token under [api.people]")
         return aips.approve(id, b["approver"], b.get("note", ""))
 
     @route("POST", "/approvals/{id}/reject")
+    @human
     def reject(q, b, id):
         need(b, "approver")
         return aips.reject(id, b["approver"], b.get("note", ""))
@@ -175,6 +214,8 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
     @route("POST", "/killswitch")
     def killswitch(q, b):
         need(b, "by")
+        if people and not b.get("engaged", True) and person(b["by"]) not in people:
+            raise ApiError(403, "releasing the kill switch needs a personal token")
         aips.set_kill_switch(b.get("engaged", True), b["by"], b.get("reason", ""))
         return {"kill_switch": aips.policy.kill_switch}
 
@@ -208,6 +249,7 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
             raise ApiError(409, str(exc)) from exc
 
     @route("POST", "/appeals/{id}/review")
+    @human
     def review(q, b, id):
         need(b, "reviewer")
         if "grant" not in b:
@@ -216,6 +258,7 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
                                   b.get("allow_resource", "*"))
 
     @route("POST", "/baselines/{asset}")
+    @human
     def baseline(q, b, asset):
         need(b, "approved_by")
         return aips.capture_baseline(asset, b["approved_by"])
@@ -271,6 +314,7 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
                 "recent": aips.agents.history(q.get("agent", [None])[0], limit(q, 50, 1000))}
 
     @route("POST", "/agents/{agent}/release")
+    @human
     def agent_release(q, b, agent):
         need(b, "by")
         return aips.release_agent(agent, b["by"], b.get("reason", ""))
@@ -301,9 +345,15 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
             self.end_headers()
             self.wfile.write(body)
 
-        def _authorised(self) -> bool:
+        def _caller(self) -> str | None:
+            """The person whose token this is, "" for the shared token, None for neither."""
             h = self.headers.get("Authorization", "")
-            return h.startswith("Bearer ") and hmac.compare_digest(h[7:].encode(), token.encode())
+            given = h[7:].encode() if h.startswith("Bearer ") else b""
+            who = "" if hmac.compare_digest(given, token.encode()) else None
+            for name, own in people.items():
+                if hmac.compare_digest(given, own.encode()):
+                    who = name
+            return who
 
         def _dispatch(self, method: str) -> None:
             try:
@@ -312,7 +362,8 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
                 return self._send(400, {"error": "bad address"})
             if method == "GET" and url.path == "/health":
                 return self._send(200, {"ok": True})
-            if not self._authorised():
+            caller = self._caller()
+            if caller is None:
                 return self._send(401, {"error": "unauthorised"})
             if method == "GET" and url.path == "/metrics":
                 with lock:
@@ -330,6 +381,13 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
                     if not isinstance(body, dict):
                         raise ValueError("body must be a JSON object")
                     _check_types(body)
+                    if caller:                           # the token says who this is; the body can't say otherwise
+                        for k in NAME_FIELDS & set(body):
+                            if body[k] and person(body[k]) != caller:
+                                raise ApiError(403, f"this token belongs to {caller}, not to '{body[k][:80]}'")
+                        body |= dict.fromkeys(NAME_FIELDS, caller)
+                except ApiError as exc:
+                    return self._send(exc.status, {"error": str(exc)})
                 except RecursionError:
                     return self._send(400, {"error": "body is nested too deeply"})
                 except json.JSONDecodeError:
@@ -342,7 +400,11 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
                 params = match(pattern, url.path)
                 if params is None:
                     continue
+                if people and not caller and fn in human_only:
+                    return self._send(403, {"error": "this decision needs a personal token (see [api.people])"})
                 try:
+                    if people and not caller and body.get("by") and person(body["by"]) in people:
+                        raise ApiError(403, f"use the personal token of {person(body['by'])}")
                     with lock:                           # turn live objects into bytes before letting go of the lock
                         data = _encode(fn(parse_qs(url.query), body, **params))
                 except ApiError as exc:
@@ -364,11 +426,14 @@ def make_handler(aips: AIPS, token: str, lock: threading.RLock) -> type[BaseHTTP
     return Handler
 
 
-def serve(aips: AIPS, host: str, port: int, token: str, lock: threading.RLock | None = None) -> ThreadingHTTPServer:
+def serve(aips: AIPS, host: str, port: int, token: str, lock: threading.RLock | None = None,
+          people: dict[str, str] | None = None) -> ThreadingHTTPServer:
     if not token or len(token) < 16:
         raise ValueError("API token must be at least 16 characters")
     lock = lock or threading.RLock()
-    srv = ThreadingHTTPServer((host, port), make_handler(aips, token, lock))
+    srv = ThreadingHTTPServer((host, port), make_handler(aips, token, lock, people))
+    if not people and aips.config.policy.two_person_rule_for_high:
+        log.warning("no personal tokens ([api.people]): HIGH-risk actions need two people and can't be approved over the API")
     t = threading.Thread(target=srv.serve_forever, name="aips-api", daemon=True)
     t.start()
     log.info("API listening on http://%s:%d", host, srv.server_address[1])

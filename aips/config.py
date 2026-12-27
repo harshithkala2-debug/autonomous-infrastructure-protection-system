@@ -19,6 +19,7 @@ from .backup.store import Cipher, ObjectStore
 from .backup.vault import Vault, VaultConfig, ensure_dir_private
 from .core.audit import AuditLedger
 from .core.policy import PolicyConfig
+from .core.state import StateFile
 from .evaluation.escalation import EscalationConfig
 from .evaluation.evaluator import EvaluatorConfig
 from .experience.store import ExperienceStore
@@ -55,6 +56,16 @@ def decode_key(val: str) -> bytes:
     if len(val) in (64, 128) and all(c in "0123456789abcdefABCDEF" for c in val):
         return bytes.fromhex(val)
     return val.encode()
+
+
+def api_people(cfg: dict[str, Any]) -> dict[str, str]:
+    """Personal API tokens: [api.people] names the environment variable that holds each person's token."""
+    out = {}
+    for name, env in cfg.get("api", {}).get("people", {}).items():
+        out[name] = os.environ.get(str(env), "")
+        if not out[name]:
+            raise ConfigError(f"environment variable {env} (the token of {name}) is not set")
+    return out
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
@@ -180,4 +191,6 @@ def build(cfg: dict[str, Any]) -> AIPS:
                                      ident.get("roles", [])),
                             PermissionBoundary.from_dict(ident.get("boundary", {})))
     aips.data_dir = data_dir  # type: ignore[attr-defined]
+    # only `aips run` continues from it and writes it (`use_state`); `aips backup ...` must not interfere
+    aips.state_file = StateFile(data_dir / "state.json", audit.key)  # type: ignore[attr-defined]
     return aips

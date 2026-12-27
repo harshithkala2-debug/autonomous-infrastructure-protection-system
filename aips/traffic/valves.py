@@ -203,6 +203,21 @@ class TrafficController:
                     v.ramping = False
         return changed
 
+    def dump(self) -> list[dict]:
+        with self._lock:
+            return [{"asset": v.asset_id, "kind": v.kind, "position": v.position, "target": v.target,
+                     "ramping": v.ramping, "reason": v.reason}
+                    for v in self._valves.values() if v.position < 1.0 or v.ramping]
+
+    def restore(self, items: list[dict]) -> None:
+        """Valves the platform still holds partly closed: without this nobody would ever open them again."""
+        for d in items:
+            pos, target = float(d["position"]), float(d["target"])
+            if not (0.0 <= pos <= 1.0 and 0.0 <= target <= 1.0):
+                raise ValueError("bad valve position")
+            v = self.valve(str(d["asset"]), str(d["kind"]))
+            v.position, v.target, v.ramping, v.reason = pos, target, d["ramping"] is True, str(d["reason"])
+
     def snapshot(self) -> list[dict]:
         return [{"id": v.id, "asset": v.asset_id, "kind": v.kind, "position": v.position, "mode": v.mode.value,
                  "ramping": v.ramping, "reason": v.reason, "admitted": v.admitted, "rejected": v.rejected}

@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.10.0
+
+**Three documented limits closed** (tests in `tests/test_restart.py`):
+
+* **If AIPS can't answer, the call stops.** Claude Code used to go ahead when the AIPS hook crashed, timed out or
+  couldn't start. Now it blocks the call (needs Claude Code 2.1.295 or newer), and a check that takes longer than 20
+  seconds becomes a question for you. Run `aips start` once to update an existing setup; `aips status` tells you if
+  you need to.
+* **`aips run` forgets nothing important when it restarts.** Incidents, approvals, account freezes, appeals, the kill
+  switch and throttled valves are kept in a signed `state.json`. If that file is damaged or missing, AIPS starts with
+  the kill switch engaged. An approved action interrupted by a crash is not run twice.
+* **Every human has their own API token** (`[api.people]`). Decisions are recorded under the token's owner, so one
+  person can't approve twice under two names. *Changed:* without personal tokens, the shared token can no longer give
+  both approvals of a HIGH-risk action.
+
 ## 1.9.0
 
 **Full code review.** All the code that protects something was read line by line (not the demo and scenario scripts),

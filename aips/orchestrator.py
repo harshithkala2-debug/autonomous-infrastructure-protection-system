@@ -26,8 +26,10 @@ from .backup.manager import BackupManager
 from .core.audit import AuditLedger
 from .core.bus import EventBus
 from .core.clock import Clock, SystemClock
-from .core.models import (ActionRequest, Disposition, Finding, IncidentStatus, Level, Verdict, to_jsonable)
-from .core.policy import ApprovalQueue, ApprovalStatus, AuthorizationPolicy, Outcome, PolicyConfig
+from .core.models import (ActionRequest, Disposition, Finding, IncidentStatus, Level, Verdict, continue_ids_after,
+                          last_id, to_jsonable)
+from .core.state import StateDamaged, StateFile, decode, encode
+from .core.policy import Approval, ApprovalQueue, ApprovalStatus, AuthorizationPolicy, Outcome, PolicyConfig
 from .decision.engine import DecisionEngine
 from .core.mesh import LayerMesh
 from .decision.playbooks import PlaybookLibrary, signal_rank
@@ -136,6 +138,9 @@ class AIPS:
         self.ticks = 0
         self.counters: Counter = Counter()
         self.verdict_log: list[Verdict] = []
+        self.state: StateFile | None = None               # set by `use_state`: what must survive a restart
+        self._save_failed = False
+        self.engine.checkpoint = self.save_state
         self.audit.append("system", "aips.started", {"assets": len(inventory), "sources": [s.name for s in self.sources],
                                                      "adapter": adapter.name, "dry_run": self.config.policy.dry_run})
 
@@ -431,6 +436,85 @@ class AIPS:
         return obs
 
     def tick(self) -> TickReport:
+        try:
+            return self._tick()
+        finally:
+            self.save_state()                             # also after a cycle that failed half-way
+
+    # ------------------------------------------------------------------ restarts
+    def save_state(self) -> None:
+        if self.state is None:
+            return
+        now = self.clock.now()
+        waiting = {rt.waiting for rt in self.engine.runtime.values() if rt.waiting}
+        approvals = [a for a in self.approvals.all() if a.status == ApprovalStatus.PENDING or a.id in waiting
+                     or now - (a.decided_at or a.created_at) < 86400]
+        try:
+            self.state.save({
+                "last_id": last_id(), "saved_at": now, "dry_run": self.dispatcher.dry_run, "policy": self.policy.dump(),
+                "approvals": encode(approvals), "engine": self.engine.dump(), "identity": self.guard.dump(),
+                "valves": self.traffic.dump(), "revert_watermark": self._revert_watermark,
+                "pending": encode(self._pending[-1000:])})
+            self._save_failed = False
+        except Exception as exc:  # noqa: BLE001 - protection goes on without it, but a human must know
+            self.counters["state_errors"] += 1
+            log.error("could not save the state file: %s", exc)
+            if not self._save_failed:
+                self._save_failed = True
+                self.notifier.send("AIPS can't save its state", f"A restart would forget approvals, freezes and the "
+                                                                f"kill switch: {exc}", "high")
+
+    def use_state(self, state: StateFile) -> None:
+        """Continue where the last run stopped, and keep ``state`` up to date from now on.
+
+        When the file is damaged, or gone although there was one, AIPS can't know what was frozen or whether the
+        kill switch was on. It then starts with the kill switch engaged: it watches and asks, but doesn't act."""
+        seen = {r.event for r in self.audit.records("state.")}
+        switch = self.audit.records("killswitch.", 1)
+        problem, was_dry = None, False
+        try:
+            data = state.load()
+            if data is not None:
+                was_dry = data["dry_run"] is True
+                self._restore(data)
+            elif "state.created" in seen:
+                problem = "the state file is gone"
+        except StateDamaged as exc:
+            problem = f"the state file is damaged ({exc})"
+        except (KeyError, TypeError, ValueError, AttributeError, StopIteration) as exc:
+            problem = f"the state file does not make sense ({type(exc).__name__}: {exc})"
+        self.state = state
+        if problem:
+            kept = state.set_aside().name if state.path.exists() else None
+            self.audit.append("system", "state.lost", {"problem": problem, "kept_as": kept})
+            self.set_kill_switch(True, "system", f"{problem}: earlier freezes, approvals and incidents are not known. "
+                                                 "Check them, then release the kill switch")
+        elif switch and switch[-1].event == "killswitch.engaged" and not self.policy.kill_switch:
+            # the audit log remembers better than an old copy of the state file
+            self.set_kill_switch(True, "system", "the audit log says it was engaged when AIPS stopped")
+        if "state.created" not in seen:
+            self.audit.append("system", "state.created", {"file": state.path.name})
+        elif not problem:
+            self.audit.append("system", "state.restored", {
+                "open_incidents": len(self.engine.active()), "pending_approvals": len(self.approvals.pending()),
+                "frozen": sorted(self.guard.frozen), "kill_switch": self.policy.kill_switch,
+                "dry_run_dropped": was_dry and not self.dispatcher.dry_run})
+        self.save_state()
+
+    def _restore(self, d: dict[str, Any]) -> None:
+        continue_ids_after(int(d["last_id"]))
+        approvals, pending = decode(list[Approval], d["approvals"]), decode(list[Finding], d["pending"])
+        self.policy.restore(d["policy"])
+        self.guard.restore(d["identity"])
+        self._revert_watermark |= decode(dict[str, float], d["revert_watermark"])
+        self._pending = pending + self._pending
+        if d["dry_run"] and not self.dispatcher.dry_run:
+            return                                        # nothing of that was ever carried out: look at it afresh
+        self.traffic.restore(d["valves"])
+        self.engine.restore(d["engine"])
+        self.approvals.restore(approvals)
+
+    def _tick(self) -> TickReport:
         self.ticks += 1
         now = self.clock.now()
         if self.backup and self.backup.due(now):
@@ -530,6 +614,7 @@ class AIPS:
         out = {"id": ap.id, "status": ap.status.value, "approvers": ap.approvers, "required": ap.approvals_required}
         if ap.status == ApprovalStatus.APPROVED and ap.request.incident_id is None:
             # no incident is waiting to pick this one up (late reverts of a contained identity): run it now
+            self.save_state()                             # first: a crash must not use the same approval twice
             res = self.dispatcher.execute(ap.request)
             self.policy.record_execution(ap.request)
             self.audit.append("L3", "action.executed", {
@@ -537,16 +622,19 @@ class AIPS:
                 "params": ap.request.params, "success": res.success, "detail": res.detail,
                 "approval": ap.id, "approved_by": ap.approvers})
             out |= {"executed": res.success, "detail": res.detail}
+        self.save_state()
         return out
 
     def reject(self, approval_id: str, approver: str, note: str = "") -> dict[str, Any]:
         ap = self.approvals.reject(approval_id, approver, note)
         self.audit.append(ap.rejected_by or approver, "approval.reject", {"approval": approval_id, "note": note})
+        self.save_state()
         return {"id": ap.id, "status": ap.status.value, "rejected_by": ap.rejected_by}
 
     def set_kill_switch(self, engaged: bool, by: str, reason: str = "") -> None:
         self.policy.kill_switch = engaged
         self.audit.append(by, "killswitch." + ("engaged" if engaged else "released"), {"reason": reason})
+        self.save_state()
         self.notifier.send("AIPS kill switch " + ("ENGAGED" if engaged else "released"), reason or by, "high")
 
     def capture_baseline(self, asset_id: str, approved_by: str) -> dict[str, Any]:
@@ -564,6 +652,7 @@ class AIPS:
     def submit_appeal(self, identity_id: str, submitted_by: str, reason: str) -> dict[str, Any]:
         a = self.guard.submit_appeal(identity_id, submitted_by, reason, self.clock.now())
         self.audit.append(submitted_by, "appeal.submitted", {"appeal": a.id, "identity": identity_id, "reason": reason})
+        self.save_state()
         self.notifier.send(f"Appeal {a.id} for {identity_id}", reason, "medium")
         return {"id": a.id, "status": a.status.value}
 
@@ -580,8 +669,14 @@ class AIPS:
         self.audit.append(reviewer, "appeal." + a.status.value,
                           {"appeal": a.id, "identity": a.identity_id, "note": note,
                            "boundary_amended": bool(rule), "restore": platform})
+        self.save_state()
         return {"id": a.id, "status": a.status.value, "identity": a.identity_id,
                 "frozen": self.guard.is_frozen(a.identity_id), "restore": platform}
+
+    def close_incident(self, incident_id: str, by: str, resolution: str, false_positive: bool = False) -> Any:
+        inc = self.engine.close_human_incident(incident_id, by, resolution, false_positive)
+        self.save_state()
+        return inc
 
     def _identity_false_positive(self, identity_id: str) -> None:
         for inc in list(self.engine.incidents.values()):

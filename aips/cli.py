@@ -104,17 +104,19 @@ def cmd_bench(args) -> int:
 
 def cmd_run(args) -> int:
     from .api.server import serve
-    from .config import build, load_config
+    from .config import api_people, build, load_config
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = load_config(args.config)
     aips = build(cfg)
+    aips.use_state(aips.state_file)
     lock = threading.RLock()
     tick_s = float(cfg.get("aips", {}).get("tick_seconds", 30))
     srv = None
     api = cfg.get("api", {})
     if not args.no_api and api.get("enabled", True):
         token = os.environ.get(api.get("token_env", "AIPS_API_TOKEN"), "")
-        srv = serve(aips, api.get("host", "127.0.0.1"), int(api.get("port", 8780)), token, lock)
+        srv = serve(aips, api.get("host", "127.0.0.1"), int(api.get("port", 8780)), token, lock,
+                    api_people(cfg))
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     if hasattr(signal, "SIGTERM"):
@@ -345,7 +347,7 @@ def cmd_experience(args) -> int:
 def cmd_agent(args) -> int:
     from .agents import claude_code
     if args.verb == "hook":
-        return claude_code.main(state_dir=args.state, scope=args.scope)
+        return claude_code.main(state_dir=args.state, scope=args.scope, deadline_s=claude_code.ANSWER_WITHIN_S)
     if args.verb == "zerotrust":
         from .agents.ztdemo import run as run_zt
         res = run_zt(print)

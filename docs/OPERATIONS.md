@@ -71,12 +71,35 @@ All endpoints except `/health` require `Authorization: Bearer <token>`.
 The API answers bad input with 400: text fields must be text, `grant`, `engaged` and `success` must be `true` or
 `false`, `confidence` is 0 to 1, and a key may appear only once.
 
-### What a restart forgets
+### Who may decide: personal tokens
 
-Incidents, pending approvals, identity freezes and the kill switch live in memory. After restarting `aips run`, check
-`/status` and engage the kill switch or freeze again if you still need it. Learned history, baselines, backups, the
-replication hold, agent freezes and the audit log are on disk. Everyone who holds the API token can act under any
-name: the two-person rule relies on the token staying with people you trust.
+The token in `AIPS_API_TOKEN` is *shared*: it is for programs. Give every human who decides something their own:
+
+```toml
+[api.people]
+alice = "AIPS_TOKEN_ALICE"     # the environment variable that holds Alice's token (16+ characters)
+bob = "AIPS_TOKEN_BOB"
+```
+
+* Approving, rejecting, closing incidents, reviewing appeals, setting baselines, releasing agents and *releasing* the
+  kill switch then need a personal token. The audit log gets the token's owner, whatever name the body says.
+* The shared token can still read, report events and findings, ask about agent calls, and *engage* the kill switch.
+* Without `[api.people]` everybody looks the same, so the shared token counts as one person: it can't give both
+  approvals of a HIGH-risk action. Alone? Set `two_person_rule_for_high = false` if you accept that.
+
+### Restarts
+
+`aips run` saves what it must not forget in `state.json` in the data folder, after every cycle and every human decision:
+incidents, approvals, account freezes, appeals, learned account behaviour, the kill switch, throttled valves and rate
+limits. It continues from there after a restart or a crash. An approved action that was interrupted is not run twice.
+
+* The file is signed with the audit key (`AIPS_AUDIT_KEY`). Set one: without it, changes made on purpose go unnoticed.
+* If the file is damaged, or gone although there was one, AIPS starts with the **kill switch engaged** and tells you.
+  Check what was frozen or waiting (the audit log has it), then release the switch. The same happens after you change
+  the audit key.
+* After switching from `dry_run = true` to `false`, old incidents and approvals are dropped: nothing of them was real.
+* Still forgotten: Level 2's evidence on cases that are not incidents yet, and statistical baselines. Both build up
+  again within minutes. Run only one `aips run` per data folder.
 
 ## AIPS web (1.5)
 
