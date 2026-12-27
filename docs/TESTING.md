@@ -24,6 +24,7 @@ python -m pytest            # or: python -m unittest discover -s tests -t .
 | `tests/test_false_alarms.py` | ordinary commands that once asked for no reason (copies into the workspace, `mktemp` folders, clearer exfiltration alert) and their harmful twins, which must still be stopped |
 | `tests/test_guard_review.py` | 1.9 review of the agent guard, 36 tests: switching AIPS off, disguised wipes, commit messages and heredocs, hook encoding and failed calls, settings files, freeze and checkpoint edge cases, zero-trust token fields |
 | `tests/test_infra_review.py` | 1.9 review of everything else, 65 tests: control loop, HTTP API input, audit head file and several writers, sandbox links, telemetry, command templates, backups and vault, version matching, Google Cloud port blocking and tokens, trust domain, hub leases and restarts |
+| `tests/test_restart.py` | the limits closed in 1.10: a hook that is slow or fails, the signed state file, restarts and crashes in the middle of approvals and of five disasters, personal API tokens |
 | `tests/test_system.py` | all 17 scenarios pass; selected scenarios across extra seeds; determinism; HTTP API (auth, incidents, approvals, metrics, audit verify, access events) |
 
 ## Scenarios and success criteria

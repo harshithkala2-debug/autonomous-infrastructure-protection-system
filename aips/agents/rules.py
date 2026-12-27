@@ -155,7 +155,7 @@ DEFAULT_RULES: list[HarmRule] = [
     HarmRule("aips_control", "self_protection",
              r"/killswitch\b|://[^\s/'\"]+/(?:approvals/[^/\s'\"]+/(?:approve|reject)|appeals/[^/\s'\"]+/review"
              r"|baselines/[^\s'\"]+|agents/[^/\s'\"]+/release)\b|"
-             r"\baips-data[/\\](?:audit\.jsonl|baselines\.json|experience\.db)\b",
+             r"\baips-data[/\\](?:audit\.jsonl|state\.json|baselines\.json|experience\.db)\b",
              0.95, True, "an agent may not switch AIPS's kill switch, approve its actions or edit its records"),
     HarmRule("hook_tamper", "self_protection", r"\.claude[/\\]settings(?:\.local)?\.json|\bdisableAllHooks\b", 0.7,
              description="change the agent's own guard-rail configuration"),

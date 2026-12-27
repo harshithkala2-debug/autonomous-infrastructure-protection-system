@@ -192,6 +192,20 @@ class AuthorizationPolicy:
                 return PolicyDecision(Outcome.REQUIRE_APPROVAL, "global autonomous action budget exhausted", approvals)
         return PolicyDecision(Outcome.ALLOW, "within autonomous policy")
 
+    def dump(self) -> dict[str, Any]:
+        with self._lock:
+            return {"kill_switch": self._kill_switch, "kill_switch_since": self.kill_switch_since,
+                    "history": [[k, t, list(ts)] for (k, t), ts in self._history.items() if ts],
+                    "global": list(self._global)}
+
+    def restore(self, d: dict[str, Any]) -> None:
+        with self._lock:
+            self._kill_switch = d["kill_switch"] is not False
+            self.kill_switch_since = float(d["kill_switch_since"])
+            for kind, target, ts in d["history"]:
+                self._history[(str(kind), str(target))] = deque(float(t) for t in ts)
+            self._global = deque(float(t) for t in d["global"])
+
     def record_execution(self, req: ActionRequest) -> None:
         now = self.clock.now()
         with self._lock:
@@ -258,7 +272,7 @@ class ApprovalQueue:
         return out
 
     def approve(self, approval_id: str, approver: str, note: str = "") -> Approval:
-        approver = _approver(approver)
+        approver = person(approver)
         with self._lock:
             a = self._items[approval_id]
             now = self.clock.now()
@@ -276,7 +290,7 @@ class ApprovalQueue:
             return a
 
     def reject(self, approval_id: str, approver: str, note: str = "") -> Approval:
-        approver = _approver(approver)
+        approver = person(approver)
         with self._lock:
             a = self._items[approval_id]
             if a.status != ApprovalStatus.PENDING:
@@ -284,6 +298,10 @@ class ApprovalQueue:
             a.status, a.decided_at, a.note = ApprovalStatus.REJECTED, self.clock.now(), note
             a.rejected_by = approver
             return a
+
+    def restore(self, items: list[Approval]) -> None:
+        with self._lock:
+            self._items |= {a.id: a for a in items}
 
     def cancel(self, incident_id: str, note: str) -> list[Approval]:
         """Withdraw what is still waiting for an incident that is over: a late yes must not change anything."""
@@ -296,7 +314,7 @@ class ApprovalQueue:
         return out
 
 
-def _approver(name: Any) -> str:
+def person(name: Any) -> str:
     """One person, one identity: 'Alice', ' alice ' and 'ALICE' are the same approver (two-person rule)."""
     if not isinstance(name, str) or not name.strip():
         raise ValueError("an approver name is required")

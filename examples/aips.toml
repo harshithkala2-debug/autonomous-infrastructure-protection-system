@@ -19,7 +19,10 @@ path = "inventory.toml"
 enabled = true
 host = "127.0.0.1"
 port = 8780
-token_env = "AIPS_API_TOKEN"
+token_env = "AIPS_API_TOKEN"        # shared token for programs: reads, reports, can engage the kill switch
+# [api.people]                      # one token per human; decisions are recorded under the token's owner
+# alice = "AIPS_TOKEN_ALICE"
+# bob = "AIPS_TOKEN_BOB"
 
 [audit]
 hmac_key_env = "AIPS_AUDIT_KEY"

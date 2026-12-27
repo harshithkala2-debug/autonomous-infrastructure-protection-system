@@ -105,13 +105,19 @@ before any code existed. It sets out the architecture that every later version b
 |---|---|
 | Directed a detailed check of the whole code, that every bug found be fixed, that anything outdated be updated, and that a new version be released. | Read the code line by line except the demo and scenario scripts, fixed the confirmed bugs and wrote 101 regression tests. Corrected its own earlier advice: running the installer again did not update an existing copy; now it does. |
 
+## 27 December: closing the documented limits (1.10.0)
+
+| Author | Claude |
+|---|---|
+| Directed that the limits listed with 1.9.0 be fixed instead of only documented. | Made a hook that can't answer stop the call, saved the state of `aips run` across restarts, and added personal API tokens. Tested restarts in the middle of the simulator's disasters. |
+
 ---
 
 ## Summary
 
 | Author | Claude |
 |---|---|
-| Concept and architecture (the concept document) | Source code (about 18,000 lines of Python) and automated tests (364) |
+| Concept and architecture (the concept document) | Source code (about 18,000 lines of Python) and automated tests (387) |
 | Product direction for every release: the layer mesh, experience, strategy exploration, Google Cloud, AI agent protection, the AIPS web, the hybrid sandbox and machine learning | Turning each specification into a working, tested implementation |
 | Design decisions and trade-offs | Simulator, benchmark and live test execution, with recorded evidence |
 | Accounts, access, approvals and the decision to publish | Documentation and the field test reports |

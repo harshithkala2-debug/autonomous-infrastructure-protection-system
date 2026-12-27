@@ -20,6 +20,7 @@ import os
 import shlex
 import shutil
 import sys
+import threading
 import tomllib
 import uuid
 from pathlib import Path
@@ -30,6 +31,9 @@ from .store import AgentStore
 
 
 MARK = "aips agent hook"
+HOOK_TIMEOUT_S = 30              # Claude Code stops the hook after this long
+ANSWER_WITHIN_S = 20.0           # AIPS answers "ask the human" by then, whatever it is still doing
+FAIL_CLOSED_SINCE = (2, 1, 295)  # Claude Code that understands "onFailure": "block"
 
 
 def home() -> Path:
@@ -99,9 +103,29 @@ def _read_event(stdin: TextIO) -> str:
     return raw.lstrip("\ufeff")                  # some shells put a byte-order mark in front of piped JSON
 
 
+def _ask(reason: str) -> dict[str, Any]:
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                   "permissionDecisionReason": reason}}
+
+
 def main(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout, state_dir: str | None = None,
-         scope: str = "session") -> int:
+         scope: str = "session", deadline_s: float | None = None) -> int:
     event: dict[str, Any] = {}
+    answering = threading.Lock()                 # whoever takes it first gives the one and only answer
+
+    def too_slow() -> None:
+        if answering.acquire(blocking=False):
+            if event.get("hook_event_name", "PreToolUse") == "PreToolUse":
+                stdout.write(json.dumps(_ask(f"AIPS could not finish checking this call within {deadline_s:.0f} s; "
+                                             "please review it yourself")))
+                stdout.flush()
+            os._exit(0)
+
+    timer = None
+    if deadline_s:
+        timer = threading.Timer(deadline_s, too_slow)
+        timer.daemon = True
+        timer.start()
     try:
         data = json.loads(_read_event(stdin) or "{}")
         if not isinstance(data, dict):
@@ -111,9 +135,10 @@ def main(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout, state_dir: str 
     except Exception as exc:  # noqa: BLE001 - never crash the agent; fall back to asking the human
         out = None
         if event.get("hook_event_name", "PreToolUse") == "PreToolUse":
-            out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
-                                          "permissionDecisionReason": f"AIPS guard error ({type(exc).__name__}: "
-                                                                      f"{exc}); please review this call yourself"}}
+            out = _ask(f"AIPS guard error ({type(exc).__name__}: {exc}); please review this call yourself")
+    if timer is not None:
+        answering.acquire()                      # too_slow() may have answered already: then this never returns
+        timer.cancel()
     if out is not None:
         stdout.write(json.dumps(out))
     return 0
@@ -124,8 +149,11 @@ def hook_settings(python: str | None = None, scope: str = "session") -> dict[str
     cmd = f"{shlex.quote(exe) if os.name != 'nt' else chr(34) + exe + chr(34)} -m aips agent hook"
     if scope != "session":
         cmd += f" --scope {scope}"
-    entry = [{"matcher": "*", "hooks": [{"type": "command", "command": cmd, "timeout": 30}]}]
-    return {"hooks": {"PreToolUse": entry, "PostToolUse": entry, "PostToolUseFailure": entry}}
+    hook = {"type": "command", "command": cmd, "timeout": HOOK_TIMEOUT_S}
+    after = [{"matcher": "*", "hooks": [hook]}]
+    # before a tool runs, a hook that crashes, times out or can't start stops the call instead of letting it through
+    before = [{"matcher": "*", "hooks": [{**hook, "onFailure": "block"}]}]
+    return {"hooks": {"PreToolUse": before, "PostToolUse": after, "PostToolUseFailure": after}}
 
 
 def read_settings(p: Path) -> dict[str, Any]:

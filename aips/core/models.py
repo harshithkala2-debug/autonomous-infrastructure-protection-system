@@ -96,6 +96,21 @@ def new_id(prefix: str) -> str:
     return f"{prefix}-{n:06d}"
 
 
+def last_id() -> int:
+    """The highest number given out so far (saved with the state, so a restart never reuses an id)."""
+    global _counter
+    with _counter_lock:
+        n = next(_counter)
+        _counter = itertools.count(n)
+    return n - 1
+
+
+def continue_ids_after(n: int) -> None:
+    global _counter
+    with _counter_lock:
+        _counter = itertools.count(max(n + 1, next(_counter)))
+
+
 def reset_ids() -> None:
     """Reset the id counter (used by deterministic simulations and tests)."""
     global _counter

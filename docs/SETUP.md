@@ -77,7 +77,7 @@ AIPS itself has no runtime dependencies.
 ## 2. Check it works
 
 ```bash
-aips version            # 1.9.0
+aips version            # 1.10.0
 python -m pytest -q     # about 2-3 minutes; every test should pass
 ```
 

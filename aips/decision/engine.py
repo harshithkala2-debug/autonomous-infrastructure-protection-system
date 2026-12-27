@@ -21,14 +21,15 @@ Lifecycle::
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, fields
+from typing import Any, Callable, get_type_hints
 
 from ..core.audit import AuditLedger
 from ..core.bus import EventBus
 from ..core.clock import Clock
 from ..core.models import (ActionRequest, ActionResult, Category, Finding, Incident, IncidentStatus, Level,
                            Severity, Verdict, to_jsonable)
+from ..core.state import decode, encode
 from ..core.policy import ApprovalQueue, ApprovalStatus, AuthorizationPolicy, Outcome
 from ..evaluation.learning import OutcomeMemory
 from ..experience.store import Episode, reward_for
@@ -134,6 +135,7 @@ class DecisionEngine:
         self.recent_resolved: dict[str, str] = {}
         self.failed_by_key: dict[str, str] = {}      # failed incidents stay with humans until closed
         self.conflicts = ConflictResolver()
+        self.checkpoint: Callable[[], None] = lambda: None      # saves the state before an approved action runs
 
     # ------------------------------------------------------------------ helpers
     def _actor(self, inc: Incident) -> str:
@@ -525,9 +527,11 @@ class DecisionEngine:
                 rt.step += 1
                 inc.status = IncidentStatus.MITIGATING
                 return
-            res = self._execute(inc, ap.request, rt.playbook.priority if rt.playbook else 9, ap.approvers)
+            # move on and save first: a crash while the action runs must not use the same approval twice
             rt.step += 1
             inc.status = IncidentStatus.MITIGATING
+            self.checkpoint()
+            res = self._execute(inc, ap.request, rt.playbook.priority if rt.playbook else 9, ap.approvers)
             if not res.success:
                 rt.step = len(self._steps(inc, rt))
         else:
@@ -635,6 +639,48 @@ class DecisionEngine:
                             {"message": message, "severity": (sev or inc.severity).name}, Level.L3_DECISION, inc.id)
         res = self.dispatcher.execute(req)
         inc.log(self.clock.now(), "notifier", "notified", message if res.success else f"notify failed: {message}")
+
+    # ------------------------------------------------------------------ restarts
+    def dump(self) -> dict[str, Any]:
+        """Open and failed incidents, and those resolved recently enough to be reopened or appealed."""
+        now = self.clock.now()
+        keep = {i.id for i in self.incidents.values() if i.active or i.status == IncidentStatus.FAILED
+                or (i.resolved_at is not None and now - i.resolved_at <= max(self.reopen_window, 86400.0))}
+        keep |= set(self.conflicts.containment.values()) & set(self.incidents)
+        skip = {"playbook", "candidates"}
+        return {
+            "incidents": [encode(self.incidents[i]) for i in self.incidents if i in keep],
+            "runtime": {i: {f.name: encode(getattr(rt, f.name)) for f in fields(rt) if f.name not in skip}
+                        | {"playbook": rt.playbook.name if rt.playbook else None,
+                           "candidates": [c.name for c in rt.candidates]}
+                        for i, rt in self.runtime.items() if i in keep},
+            "active_by_key": {k: v for k, v in self.active_by_key.items() if v in keep},
+            "recent_resolved": {k: v for k, v in self.recent_resolved.items() if v in keep},
+            "failed_by_key": {k: v for k, v in self.failed_by_key.items() if v in keep},
+            "containment": dict(self.conflicts.containment)}
+
+    def restore(self, d: dict[str, Any]) -> None:
+        incidents = {i.id: i for i in decode(list[Incident], d["incidents"])}
+        books = {p.name: p for p in self.playbooks.playbooks}
+        hints = get_type_hints(Runtime)
+        runtime = {}
+        for iid, raw in d["runtime"].items():
+            vals = {k: decode(hints[k], v) for k, v in raw.items() if k in hints and k not in ("playbook", "candidates")}
+            runtime[iid] = Runtime(books.get(raw["playbook"]), **vals,
+                                   candidates=[books[n] for n in raw["candidates"] if n in books])
+        maps = [decode(dict[str, str], d[k]) for k in ("active_by_key", "recent_resolved", "failed_by_key", "containment")]
+        if set(runtime) != set(incidents) or any(v not in incidents for m in maps for v in m.values()):
+            raise ValueError("the saved incidents don't fit together")
+        self.incidents |= incidents
+        self.runtime |= runtime
+        for mine, saved in zip((self.active_by_key, self.recent_resolved, self.failed_by_key,
+                                self.conflicts.containment), maps):
+            mine |= saved
+        for inc in incidents.values():
+            if inc.active and inc.playbook and runtime[inc.id].playbook is None:
+                inc.level = Level.HUMAN              # an update removed the playbook that was running
+                self._notify(inc, f"{inc.signal} on {inc.asset_id}: its playbook {inc.playbook} no longer exists; "
+                                  "human decision needed")
 
     # ------------------------------------------------------------------ human operations
     def close_human_incident(self, incident_id: str, by: str, resolution: str, false_positive: bool = False) -> Incident:

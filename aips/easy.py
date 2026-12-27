@@ -9,7 +9,9 @@ happens next in plain words. Nothing here changes how AIPS judges anything.
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -52,6 +54,28 @@ def hook_command(p: Path) -> str | None:
                 if MARK in cmd:
                     return cmd
     return None
+
+
+def fails_closed(p: Path) -> bool:
+    """Does Claude Code stop a call when the AIPS hook before it can't answer? (Hooks from before 1.10 don't.)"""
+    for e in (_load(p).get("hooks") or {}).get("PreToolUse") or []:
+        for h in (e.get("hooks") if isinstance(e, dict) else None) or []:
+            if isinstance(h, dict) and MARK in str(h.get("command", "")) and h.get("onFailure") == "block":
+                return True
+    return False
+
+
+def old_claude_code() -> str | None:
+    """The version of the `claude` command, if it is too old to stop calls when a hook fails."""
+    exe = shutil.which("claude")
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    m = re.match(r"\s*(\d+)\.(\d+)\.(\d+)", out.stdout or "")
+    return m.group(0).strip() if m and tuple(map(int, m.groups())) < claude_code.FAIL_CLOSED_SINCE else None
 
 
 def _hook_python(cmd: str) -> str:
@@ -129,6 +153,11 @@ def start(yes: bool = False, ask: Ask = input, say: Say = print) -> int:
     if not all(ok for _, ok in checks):
         say("Something is wrong with this AIPS install. Please report it on GitHub.")
         return 1
+    old = old_claude_code()
+    if old:
+        say("")
+        say(f"Note: your Claude Code is {old}. Update it to 2.1.295 or newer: older versions let a call through when")
+        say("AIPS itself can't run.")
     say("")
     say("You're protected. One last step: restart Claude Code (close it and open it again).")
     say("")
@@ -156,6 +185,8 @@ def status(say: Say = print) -> int:
         say("Run `aips start` again to fix it.")
         return 1
     say("AIPS is ON: Claude Code is protected. (If you just turned it on, restart Claude Code.)")
+    if not fails_closed(p):
+        say("This setup is from an older AIPS: calls still go through if AIPS can't run. Run `aips start` to fix that.")
     g = claude_code.load_guard()
     try:
         snap = g.snapshot()

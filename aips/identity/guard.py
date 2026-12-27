@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable
 
+from ..core.state import decode, encode
 from ..core.models import Category, Evidence, Finding, Severity, new_id
 
 SENSITIVE_ACTIONS = ("iam.*", "*.delete", "secrets.*", "kms.*", "*.export", "billing.*", "audit.disable",
@@ -210,6 +211,7 @@ class IdentityGuard:
         self._anomalies: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=50))
         self._exceptions: dict[str, set[tuple[str, str]]] = defaultdict(set)
         self.history: dict[str, deque[ActionRecord]] = defaultdict(lambda: deque(maxlen=2000))
+        self.amendments: dict[str, list[PermissionRule]] = {}      # rules added by granted appeals
         self.on_false_positive = on_false_positive
         self._lock = threading.RLock()
         self.stats = Counter()
@@ -396,11 +398,41 @@ class IdentityGuard:
             self._anomalies.pop(a.identity_id, None)
             if allow_rule:
                 self.boundaries.setdefault(a.identity_id, PermissionBoundary()).allow.append(allow_rule)
+                self.amendments.setdefault(a.identity_id, []).append(allow_rule)
             if self.on_false_positive:
                 self.on_false_positive(a.identity_id)
         else:
             a.status = AppealStatus.DENIED
         return a
+
+    # -- restarts ----------------------------------------------------------------
+    def dump(self) -> dict[str, Any]:
+        with self._lock:
+            return encode({"frozen": self.frozen, "sessions": self.sessions, "revoked": self.revoked_sessions,
+                           "appeals": self.appeals, "amendments": self.amendments, "profiles": self.profiles,
+                           # what a frozen identity did is still needed to revert its late actions
+                           "history": {i: self.history[i] for i in self.frozen if i in self.history}})
+
+    def restore(self, d: dict[str, Any]) -> None:
+        frozen = decode(dict[str, dict[str, Any]], d["frozen"])
+        sessions, revoked = decode(dict[str, set[str]], d["sessions"]), decode(set[str], d["revoked"])
+        appeals = decode(dict[str, Appeal], d["appeals"])
+        amendments = decode(dict[str, list[PermissionRule]], d["amendments"])
+        profiles = decode(dict[str, BehaviorProfile], d["profiles"])
+        history = decode(dict[str, list[ActionRecord]], d["history"])
+        if any(len(p.hours) != 24 for p in profiles.values()):
+            raise ValueError("bad behaviour profile")
+        with self._lock:
+            self.frozen |= frozen
+            self.sessions.update(sessions)
+            self.revoked_sessions |= revoked
+            self.appeals |= appeals
+            self.amendments = amendments
+            for iid, rules in amendments.items():
+                self.boundaries.setdefault(iid, PermissionBoundary()).allow.extend(rules)
+            self.profiles.update(profiles)
+            for iid, recs in history.items():
+                self.history[iid].extend(recs)
 
     def snapshot(self) -> dict[str, Any]:
         return {"identities": len(self.identities), "frozen": dict(self.frozen),

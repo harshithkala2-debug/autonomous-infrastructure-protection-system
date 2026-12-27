@@ -280,9 +280,10 @@ before the fixes. Expect new evasions to exist. Every one reported becomes a tes
   static analysis can't decide everything: new evasions will exist, and code that runs native routines (`ctypes`,
   C extensions) can bypass Python tracing. Behaviour checks, checkpoints, taint and freezing reduce the damage, but for agents you don't
   trust, also run them in an OS-level sandbox (a container or VM, a separate user, no production credentials).
-* **The hook must be able to run.** Claude Code goes ahead with a call when a hook times out or can't start (for
-  example because its Python was removed). `aips status` shows whether the hook works. AIPS doesn't use Claude Code's
-  `"onFailure": "block"`, because then a broken install would block every call, including the ones that repair it.
+* **If AIPS can't answer, the call stops.** After 20 seconds AIPS asks you instead of deciding. If the hook crashes or
+  can't start, Claude Code (2.1.295 or newer) blocks the call. So if AIPS's own files are damaged or deleted, Claude Code
+  can't do anything until you run the installer or `aips start` in your own terminal, or remove the AIPS hooks from
+  `~/.claude/settings.json`. Older versions of Claude Code let such calls through.
 * **Checkpoints cover files.** Paths are taken from tool arguments and, for shell calls, from common commands
   (`rm`, `mv`, `cp`, `Remove-Item`, `>` redirects, `tee`, `sed -i`…). A program that writes files on its own
   (`python script.py`) is not checkpointed. Anything sent over the network or done in a cloud API can't be

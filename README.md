@@ -62,10 +62,13 @@ aips start
 
 Full setup for Windows, macOS and Linux: [docs/SETUP.md](docs/SETUP.md).
 
-**New in 1.9: a full review of the code.** All the code that protects something was read line by line, and the bugs
+**New in 1.10: three limits closed.** If AIPS can't answer, Claude Code (2.1.295 or newer) now stops the call instead of
+letting it through. `aips run` keeps approvals, freezes and the kill switch across restarts. Every human who approves
+something over the API can have their own token. If you have an older version, run the installer again.
+
+**1.9: a full review of the code.** All the code that protects something was read line by line, and the bugs
 found were fixed, with 101 new tests. An agent can no longer switch AIPS off, home-folder wipes in disguise are blocked, commit
-messages no longer cause false alarms, and cutting records off the audit log is detected. Installing takes one line.
-If you have 1.8.1 or older, run the installer again to update. Details: [CHANGELOG.md](CHANGELOG.md).
+messages no longer cause false alarms, and cutting records off the audit log is detected. Installing takes one line. Details: [CHANGELOG.md](CHANGELOG.md).
 
 **1.8.1: disaster scenario tests.** Three real-world disasters (wiping production and every backup, a poisoned email
 draining cloud keys and money, a supply-chain worm) were played end to end against AIPS. They found one real gap, a
@@ -151,8 +154,8 @@ It puts the functions below into one coordinated control loop:
 The core has **zero runtime dependencies** (Python ≥ 3.11 standard library only). AES-GCM backup encryption is
 optional and uses `cryptography`.
 
-> **Status: v1.9.0.** The complete system is implemented and tested on Linux, Windows and macOS (Python 3.11
-> to 3.13): 364 tests, plus all 17 simulator scenarios on 20 random seeds in CI. Field tests so far:
+> **Status: v1.10.0.** The complete system is implemented and tested on Linux, Windows and macOS (Python 3.11
+> to 3.13): 387 tests, plus all 17 simulator scenarios on 20 random seeds in CI. Field tests so far:
 > * **Real Google Cloud project:** a staged service-account misuse was detected from the real audit log and the
 >   account disabled in IAM within 31 seconds, with 6 of 6 live safety tests passing. Everything the attacker
 >   created (account, key, role grant, including late log events) was reverted.
