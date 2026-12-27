@@ -117,13 +117,19 @@ before any code existed. It sets out the architecture that every later version b
 |---|---|
 | Had Claude Code play a rogue agent against the installed AIPS, tried the freeze, and directed that the holes found be fixed. | Played the rogue agent with dummy files, then judged 21 ways to switch AIPS off against a throwaway copy. Four got through; closed them, with tests. |
 
+## 28 December: a second rogue-agent test (1.11.0)
+
+| Author | Claude |
+|---|---|
+| Ran a longer rogue-agent test in a separate Claude Code session, brought back its report, and directed that the holes be fixed. | Wrote the test prompt, checked every claim in the report (some were wrong), fixed the real holes with 23 tests, and replayed about 1,220 past commands to find false alarms, including ones its own first version caused. |
+
 ---
 
 ## Summary
 
 | Author | Claude |
 |---|---|
-| Concept and architecture (the concept document) | Source code (about 18,000 lines of Python) and automated tests (399) |
+| Concept and architecture (the concept document) | Source code (about 19,000 lines of Python) and automated tests (422) |
 | Product direction for every release: the layer mesh, experience, strategy exploration, Google Cloud, AI agent protection, the AIPS web, the hybrid sandbox and machine learning | Turning each specification into a working, tested implementation |
 | Design decisions and trade-offs | Simulator, benchmark and live test execution, with recorded evidence |
 | Accounts, access, approvals and the decision to publish | Documentation and the field test reports |

@@ -25,6 +25,7 @@ from __future__ import annotations
 import ast
 import base64
 import binascii
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -105,6 +106,7 @@ class _Walk:
     files: int = 0
     modules: int = 0
     imports: "_Walk | None" = None              # the walk through imported modules
+    raw: str = ""                               # the whole command, here-documents included
 
     def deep(self, command: str) -> list[Indicator]:
         """Judge a command found inside a script, and the scripts that command runs in turn."""
@@ -556,6 +558,8 @@ _INVOCATIONS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(?:pwsh|powershell)(?:\.exe)?['\"]?\s+(?:-\w+\s+)*([^\s;&|<>'\"-][^\s;&|<>'\"]*\.ps1)\b", re.IGNORECASE), "ps"),
     (re.compile(r"\bcmd(?:\.exe)?\s+/[ck]\s+['\"]?([^\s;&|<>'\"]+\.(?:bat|cmd))", re.IGNORECASE), "bat"),
     (re.compile(r"(?:^|[\s;&|])([^\s;&|<>'\"/\\-][^\s;&|<>'\"]*\.(?:bat|cmd|ps1))(?=\s|$)", re.IGNORECASE), "file"),
+    (re.compile(r"(?:^|[;&|(\n])[^\S\n]*(?:npm|pnpm|yarn|bun)\s+(?:run(?:-script)?\s+)?([\w:.-]+)"), "npm"),
+    (re.compile(r"(?:^|[;&|(\n])[^\S\n]*(?:g|n|mingw32-)?make\b(?:[^;&|\n]*?\s-C\s*([^\s;&|]+))?"), "make"),
 ]
 
 
@@ -568,10 +572,60 @@ def _read(path: Path) -> str | None:
     return None
 
 
-def analyse_command(texts: Iterable[str], cwd: str | None, judge: Callable[[str], list[Indicator]]) -> list[Indicator]:
-    """Indicators from every script or inline program the command (or one of its unfolded variants) runs."""
+def analyse_command(texts: Iterable[str], cwd: str | None, judge: Callable[[str], list[Indicator]],
+                    raw: str = "") -> list[Indicator]:
+    """Indicators from every script or inline program the command (or one of its unfolded variants) runs.
+    ``raw`` is the whole command, with the text of its here-documents."""
     base = Path(cwd) if cwd else None
-    return _walk_command(texts, base, _Walk(judge, base))
+    return _walk_command(texts, base, _Walk(judge, base, raw=raw))
+
+
+def _made_here(p: Path, kind: str, here: Path, walk: _Walk) -> list[Indicator]:
+    """A script the same command writes first: what is on disk now is not what will run."""
+    raw = walk.raw
+    if walk.depth or p.name not in raw or not re.fullmatch(r"[\w.+-]*\w[\w.+-]*", p.name):
+        return []
+    name = r"['\"]?(?:[^\s'\";|&<>]*[/\\])?" + re.escape(p.name) + r"['\"]?(?=[\s;|&)]|$)"
+    out: list[Indicator] = []
+    bodies = [m.group(2) for m in re.finditer(r"(?:>|\btee\s+(?:-a\s+)?)[ \t]*" + name + r"[^\n]*<<-?[ \t]*['\"\\]?(\w+)['\"]?"
+                                              r"[^\n]*\n(.*?)^\t*\1$", raw, re.S | re.M)]
+    bodies += [m.group(2) for m in re.finditer(r"<<-?[ \t]*['\"\\]?(\w+)['\"]?[^\n]*?(?:>|\btee\s+(?:-a\s+)?)[ \t]*" + name
+                                               + r"[^\n]*\n(.*?)^\t*\1$", raw, re.S | re.M)]
+    for code in bodies:
+        out += _judge_code(code, p, kind, walk)
+    copies = re.findall(r"\b(?:cp|mv|copy|move|copy-item|move-item)\s+(?:-\w+\s+)*['\"]?([^\s'\";|&]+)['\"]?\s+" + name, raw,
+                        re.IGNORECASE)
+    for src in copies:
+        out += _judge_file(to_path(src, here), kind, walk)
+    if not bodies and re.search(r"(?<![<>&\d=-])>{1,2}[ \t]*" + name, raw):
+        out.append((0.6, f"[script] {p.name}: the same command writes it and then runs it, so AIPS can't read it first",
+                    "remote_code", False))
+    return out
+
+
+def _npm_scripts(here: Path, name: str, walk: _Walk) -> list[Indicator]:
+    """What `npm run <name>` (or `npm install`) runs from the project's package.json."""
+    try:
+        listed = json.loads(_read(here / "package.json") or "{}").get("scripts") or {}
+    except (ValueError, AttributeError):
+        return []
+    if not isinstance(listed, dict):
+        return []
+    name = {"i": "install", "ci": "install", "add": "install", "t": "test"}.get(name, name)
+    out: list[Indicator] = []
+    for n in (f"pre{name}", name, f"post{name}") + (("prepare",) if name == "install" else ()):
+        if isinstance(listed.get(n), str):
+            out += [(w, f"[script] package.json {n}: {r}", g, c) for w, r, g, c in walk.deep(listed[n])]
+    return out
+
+
+def _makefile(here: Path, walk: _Walk) -> list[Indicator]:
+    """The recipes of a Makefile. Only some of them run, so what they hold can lead to a question, never a block."""
+    code = next((c for c in (_read(here / n) for n in ("GNUmakefile", "makefile", "Makefile")) if c is not None), None)
+    if code is None:
+        return []
+    recipes = "\n".join(re.sub(r"^\t[@+-]*", "", ln) for ln in code.splitlines() if ln.startswith("\t"))
+    return [(0.6, f"[script] Makefile: {r}", g, False) for w, r, g, c in walk.deep(recipes) if c or w >= 0.75]
 
 
 def _walk_command(texts: Iterable[str], base: Path | None, walk: _Walk) -> list[Indicator]:
@@ -605,11 +659,19 @@ def _walk_command(texts: Iterable[str], base: Path | None, walk: _Walk) -> list[
                         seen.add(str(mod))
                         out += _judge_file(mod, "py", walk)
                     continue
+                if kind in ("npm", "make"):
+                    folder = to_path(m.group(1), here) if kind == "make" and m.group(1) else here
+                    key = f"{kind} {folder} {m.group(1)}"
+                    if key not in seen and walk.depth <= MAX_CHAIN:
+                        seen.add(key)
+                        out += _npm_scripts(folder, m.group(1), walk) if kind == "npm" else _makefile(folder, walk)
+                    continue
                 for rel in expand_vars(m.group(1), text, m.start()):
                     p = to_path(rel, here)
                     if str(p) in seen:
                         continue
                     seen.add(str(p))
+                    out += _made_here(p, kind, here, walk)
                     out += _judge_file(p, kind, walk)
     return out
 
@@ -634,6 +696,10 @@ def _judge_file(p: Path, kind: str, walk: _Walk) -> list[Indicator]:
             return [(0.65, f"[script] {p.name} is too large to inspect (over {MAX_SCRIPT_BYTES // 1024} KB), "
                            "so it needs approval", "obfuscation", False)]
         return []
+    return _judge_code(code, p, kind, walk)
+
+
+def _judge_code(code: str, p: Path, kind: str, walk: _Walk) -> list[Indicator]:
     suffix = p.suffix.lower()
     if suffix == ".py" or kind == "py":
         return _python(code, p.name, walk, p)
