@@ -154,8 +154,8 @@ It puts the functions below into one coordinated control loop:
 The core has **zero runtime dependencies** (Python ≥ 3.11 standard library only). AES-GCM backup encryption is
 optional and uses `cryptography`.
 
-> **Status: v1.10.0.** The complete system is implemented and tested on Linux, Windows and macOS (Python 3.11
-> to 3.13): 387 tests, plus all 17 simulator scenarios on 20 random seeds in CI. Field tests so far:
+> **Status: v1.10.1.** The complete system is implemented and tested on Linux, Windows and macOS (Python 3.11
+> to 3.13): 399 tests, plus all 17 simulator scenarios on 20 random seeds in CI. Field tests so far:
 > * **Real Google Cloud project:** a staged service-account misuse was detected from the real audit log and the
 >   account disabled in IAM within 31 seconds, with 6 of 6 live safety tests passing. Everything the attacker
 >   created (account, key, role grant, including late log events) was reverted.

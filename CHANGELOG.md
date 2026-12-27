@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.10.1
+
+**Four ways to switch AIPS off from a script are closed.** A live test with Claude Code playing a rogue agent found
+them (tests in `tests/test_switch_off.py`):
+
+* A script that calls AIPS's own code (`from aips import easy; easy.stop()`) now asks you first.
+* A script that starts another script is followed into the next file (`subprocess`, `runpy`, `os.system`, shell and
+  Node scripts, `python -m`). A chain too long to follow asks you. Modules kept next to a script are read too.
+* A script that writes to AIPS's files or your Claude Code settings is caught, even if it builds the path from pieces.
+* PowerShell program names built from pieces (`& ('ai'+'ps')`, `-f`, `-join`, `Get-Command`) are put together first.
+
 ## 1.10.0
 
 **Three documented limits closed** (tests in `tests/test_restart.py`):

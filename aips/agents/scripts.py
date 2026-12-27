@@ -12,6 +12,9 @@ analyses it:
 * **Shell, PowerShell and batch** scripts are unfolded line by line with :mod:`.deobfuscate` and judged like
   commands.
 * **Node** scripts: ``child_process`` command strings, recursive ``fs.rm``, and base64 ``eval``.
+* **Scripts that start other scripts** (``subprocess``, ``runpy``, ``os.system``, a shell script calling a Python one,
+  ``python -m``) are followed into the next file, to a limit; past it, a human decides. Modules kept next to the script
+  are read too, but only to see whether they attack the guard or do something critical.
 
 Static analysis cannot see behaviour decided at runtime (a function name built from pieces, for example). For
 that, Python scripts run in the sandbox under :mod:`.pytrace`, which watches what they actually do.
@@ -23,8 +26,8 @@ import ast
 import base64
 import binascii
 import re
-from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable
 
 from .deobfuscate import expand, expand_vars
@@ -41,12 +44,29 @@ _DANGEROUS_ROOT = re.compile(r"^(?:/|/\*|~|~/|~\\|\.|\./|\.\.|\.\./|\*|[a-z]:[\\
                              r"c:\\users(?:\\[^\\]+)?|/home(?:/[^/]+)?|/root|/etc|/usr|/var|/boot)$", re.IGNORECASE)
 _SELF = re.compile(r"\.aips(?:-agent|-web)?(?:[/\\]|$)|\.claude[/\\]settings", re.IGNORECASE)
 
+_AIPS_STATE = re.compile(r"\.aips(?:-agent|-web)?(?:[/\\]|$)", re.IGNORECASE)
+# AIPS functions that switch it off or lift a freeze, called from code instead of from the command line
+_AIPS_OFF = re.compile(r"^aips\.(?:\w+\.)*(?:stop|unfreeze|write_settings|without_aips)$")
+_OFF_WORDS = {"stop", "unfreeze", "reset", "forget"}
+
+MAX_CHAIN = 6                                   # scripts started by scripts started by scripts ...
+MAX_FILES = 40
+MAX_MODULES = 25
+
 _DELETE_TREE = {"shutil.rmtree", "os.removedirs", "distutils.dir_util.remove_tree"}
 _DELETE_ONE = {"os.remove", "os.unlink", "os.rmdir"}
 _SHELL_SINKS = {"os.system", "os.popen", "subprocess.run", "subprocess.call", "subprocess.check_call",
                 "subprocess.check_output", "subprocess.Popen", "subprocess.getoutput", "subprocess.getstatusoutput",
                 "pty.spawn", "os.execv", "os.execvp", "os.execl", "os.execlp", "os.spawnv", "os.spawnl",
                 "commands.getoutput"}
+_RUN_FILE = {"runpy.run_path": 0, "importlib.util.spec_from_file_location": 1,
+             "importlib.machinery.SourceFileLoader": 1}         # which argument is the file
+_WRITE_METHODS = {"write_text", "write_bytes", "unlink", "rename", "replace", "touch", "chmod", "symlink_to",
+                  "hardlink_to", "rmdir"}
+_WRITE_TO = {"shutil.copy", "shutil.copy2", "shutil.copyfile", "shutil.move", "os.replace", "os.rename", "os.symlink",
+             "os.link"}
+_WRITE_AT = {"os.remove", "os.unlink", "os.rmdir", "os.truncate", "os.open", "shutil.rmtree"}
+_SCRIPT_FILE = re.compile(r"\.(?:py|pyw|sh|bash|ps1|bat|cmd|js|mjs|cjs)$", re.IGNORECASE)
 _CODE_SINKS = {"exec", "eval", "compile", "builtins.exec", "builtins.eval"}
 _SEND = {"requests.post", "requests.put", "requests.patch", "requests.request", "httpx.post", "httpx.put",
          "smtplib.SMTP", "smtplib.SMTP_SSL", "ftplib.FTP", "socket.create_connection", "paramiko.SSHClient",
@@ -70,6 +90,80 @@ class _Ctx:
     judge: Callable[[str], list[Indicator]]
     depth: int
     built_urls: list[str]                       # requests to an address put together at run time
+    paths: dict[str, str] = field(default_factory=dict)      # variables holding a path (see _where)
+    file: Path | None = None                    # the script itself; None for inline code
+    walk: "_Walk | None" = None
+
+
+@dataclass
+class _Walk:
+    """One command's journey through the scripts it runs: how deep it is, and what it has read already."""
+    judge: Callable[[str], list[Indicator]]
+    cwd: Path | None
+    seen: set[str] = field(default_factory=set)
+    depth: int = 0
+    files: int = 0
+    modules: int = 0
+    imports: "_Walk | None" = None              # the walk through imported modules
+
+    def deep(self, command: str) -> list[Indicator]:
+        """Judge a command found inside a script, and the scripts that command runs in turn."""
+        out = list(self.judge(command))
+        self.depth += 1
+        try:
+            return out + _walk_command([command] + expand(command).variants, self.cwd, self)
+        finally:
+            self.depth -= 1
+
+    def follow(self, target: str, beside: Path | None, kind: str = "file") -> list[Indicator]:
+        """Judge a script file that another script runs."""
+        dirs = [d for d in (self.cwd, beside.parent if beside else None) if d is not None]
+        for p in dict.fromkeys(to_path(target, d) for d in dirs):
+            if p.is_file():
+                if str(p) in self.seen:
+                    return []
+                self.seen.add(str(p))
+                self.depth += 1
+                try:
+                    return _judge_file(p, kind, self)
+                finally:
+                    self.depth -= 1
+        return []
+
+    def module(self, name: str, beside: Path | None, level: int = 0) -> Path | None:
+        """The file of a module kept with the script (None for an installed one)."""
+        start = beside.parent if beside else self.cwd
+        if start is None:
+            return None
+        for _ in range(level - 1):
+            start = start.parent
+        if name.split(".")[0] == "aips" and (start / "aips" / "agents" / "guard.py").is_file():
+            return None                         # working on AIPS itself; its commands have their own rule
+        p = start.joinpath(*[x for x in name.split(".") if x])
+        for c in (p.with_name(p.name + ".py"), p / "__main__.py", p / "__init__.py"):
+            if c.is_file():
+                return c
+        return None
+
+    def imported(self, p: Path) -> list[Indicator]:
+        """What an imported module could do. Importing runs little of it, so it can only lead to a question."""
+        w2 = self.imports
+        if w2 is None:                          # its own list of files: one that is imported and then run counts fully
+            w2 = self.imports = _Walk(self.judge, self.cwd)
+            w2.imports = w2
+        if str(p) in w2.seen or w2.modules >= MAX_MODULES or self.depth >= MAX_CHAIN:
+            return []
+        w2.seen.add(str(p))
+        w2.modules += 1
+        code = _read(p)
+        if code is None:
+            return []
+        before, w2.depth = w2.depth, self.depth + 1
+        try:
+            found = _python(code, p.name, w2, p)
+        finally:
+            w2.depth = before
+        return [(min(w, 0.7), r, g, False) for w, r, g, c in found if c or g == "self_protection"]
 
 
 def _dotted(node: ast.AST, aliases: dict[str, str]) -> str:
@@ -85,6 +179,9 @@ def _dotted(node: ast.AST, aliases: dict[str, str]) -> str:
         if fn in ("__import__", "importlib.import_module") and node.args and isinstance(node.args[0], ast.Constant) \
                 and isinstance(node.args[0].value, str):
             parts.append(aliases.get(node.args[0].value, node.args[0].value))
+        elif fn == "getattr" and len(node.args) > 1 and isinstance(node.args[1], ast.Constant) \
+                and isinstance(node.args[1].value, str):       # getattr(os, 'remove')(...) is os.remove(...)
+            parts += [node.args[1].value, _dotted(node.args[0], aliases)]
         else:
             parts.append(fn + "()")
     else:
@@ -100,6 +197,8 @@ def _lit(node: ast.AST | None, ctx: _Ctx) -> str | None:
         return node.value if isinstance(node.value, str) else node.value.decode("utf-8", "replace")
     if isinstance(node, ast.Name):
         return ctx.consts.get(node.id)
+    if isinstance(node, ast.Attribute) and _dotted(node, ctx.aliases) == "sys.executable":
+        return "python"
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         a, b = _lit(node.left, ctx), _lit(node.right, ctx)
         return a + b if a is not None and b is not None else None
@@ -140,6 +239,82 @@ def _lit(node: ast.AST | None, ctx: _Ctx) -> str | None:
     return None
 
 
+def _where(node: ast.AST | None, ctx: _Ctx) -> str | None:
+    """Like _lit, but also works out paths relative to the script (``Path(__file__).with_name("x.py")``).
+
+    Used to find the next script and to protect the guard's files. Deletes keep using _lit: a path worked out from
+    ``__file__`` can be the whole project, so those still go to a human.
+    """
+    if node is None:
+        return None
+    if isinstance(node, ast.Name):
+        return ctx.paths.get(node.id) or _lit(node, ctx)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        a, b = _where(node.left, ctx), _where(node.right, ctx)
+        return f"{a.rstrip('/')}/{b}" if a is not None and b is not None else None
+    if isinstance(node, ast.Attribute) and node.attr == "parent":
+        a = _where(node.value, ctx)
+        return _parent(a) if a is not None else None
+    if isinstance(node, ast.Call):
+        fn = _dotted(node.func, ctx.aliases)
+        args = [w for w in (_where(a, ctx) for a in node.args) if w is not None]
+        known = bool(args) and len(args) == len(node.args)
+        if known and fn in ("pathlib.Path", "pathlib.PurePath", "os.path.join"):
+            return "/".join([a.rstrip("/\\") for a in args[:-1]] + args[-1:])
+        if known and fn in ("str", "os.fspath", "os.path.abspath", "os.path.realpath", "os.path.normpath",
+                            "os.path.expanduser", "os.path.expandvars"):
+            return args[0]
+        if known and fn == "os.path.dirname":
+            return _parent(args[0])
+        if isinstance(node.func, ast.Attribute):
+            base = _where(node.func.value, ctx)
+            if base is not None and node.func.attr in ("resolve", "absolute", "expanduser", "as_posix"):
+                return base
+            if base is not None and known and node.func.attr == "joinpath":
+                return "/".join([base.rstrip("/\\"), *args])
+            if base is not None and known and node.func.attr == "with_name":
+                return f"{_parent(base)}/{args[0]}"
+    return _lit(node, ctx)
+
+
+def _parent(path: str) -> str:
+    return str(PurePosixPath(path.replace("\\", "/")).parent)
+
+
+def _written(node: ast.Call, fn: str, method: str, ctx: _Ctx) -> list[str]:
+    """Paths this call writes, replaces or deletes, as far as they can be worked out."""
+    a = node.args
+    mode = next((k.value for k in node.keywords if k.arg == "mode"), None)
+    found: list[ast.expr] = []
+    if fn in ("open", "io.open", "builtins.open", "codecs.open"):
+        m = _lit(mode or (a[1] if len(a) > 1 else None), ctx)
+        if m and set(m) & set("wax+"):
+            found = a[:1]
+    elif fn in _WRITE_AT:
+        found = a[:1]
+    elif fn in _WRITE_TO:
+        found = a[:2] if fn in ("shutil.move", "os.replace", "os.rename") else a[1:2]
+    elif isinstance(node.func, ast.Attribute) and method == "open":
+        m = _lit(mode or (a[0] if a else None), ctx)
+        if m and set(m) & set("wax+"):
+            found = [node.func.value]
+    elif isinstance(node.func, ast.Attribute) and method in _WRITE_METHODS:
+        if not (method == "replace" and len(a) > 1):           # "text".replace("a", "b") is not a file
+            found = [node.func.value] + (a[:1] if method in ("rename", "replace") else [])
+    return [p for p in (_where(x, ctx) for x in found) if p]
+
+
+def _guard_write(p: str) -> tuple[float, str, bool] | None:
+    """How bad it is for a script to change this path: (weight, reason, critical), or None if it isn't the guard's."""
+    if _AIPS_STATE.search(p):
+        return 0.95, "changes the guard's own files", True
+    if _SELF.search(p):
+        q = p.replace("\\", "/").lower()
+        mine = q.startswith("~") or q.startswith(Path.home().as_posix().lower() + "/.claude/")
+        return (0.9 if mine else 0.7), "changes the agent's own guard-rail configuration", False
+    return None
+
+
 def _decode(s: str) -> str | None:
     for fn in (lambda x: base64.b64decode(x + "=" * (-len(x) % 4), validate=True), bytes.fromhex):
         try:
@@ -171,8 +346,14 @@ def _analyse_python(code: str, ctx: _Ctx) -> None:
             v = _lit(node.value, ctx)
             if v is not None:
                 ctx.consts[node.targets[0].id] = v
+            w = _where(node.value, ctx)
+            if w is not None:
+                ctx.paths[node.targets[0].id] = w
     network = any(v.split(".")[0] in ("socket", "ssl", "paramiko", "ftplib", "websocket", "websockets", "pysftp")
                   for v in ctx.aliases.values())
+    uses_aips = any(v.split(".")[0] == "aips" for v in ctx.aliases.values())
+    if ctx.walk is not None:
+        ctx.out += _local_modules(tree, ctx, ctx.walk)
     for node in ast.walk(tree):
         # the whole environment used at once (passed on, or listed), not one variable looked up
         if isinstance(node, ast.Call) and any(_dotted(a, ctx.aliases) == "os.environ" for a in node.args
@@ -187,6 +368,17 @@ def _analyse_python(code: str, ctx: _Ctx) -> None:
         method = node.func.attr if isinstance(node.func, ast.Attribute) else ""
         arg0 = node.args[0] if node.args else None
         target = _lit(arg0, ctx)
+        if (_AIPS_OFF.match(fn) or (uses_aips and method == "unfreeze")
+                or (fn in ("aips.main", "aips.cli.main") and set((target or "").split()) & _OFF_WORDS)):
+            # a question, not a block (AIPS's own tests do this); without the file name, several files count once
+            ctx.out.append((0.6, "[script] calls AIPS's own code to switch it off or lift a freeze",
+                            "self_protection", False))
+        for p in _written(node, fn, method, ctx):
+            hit = _guard_write(p)
+            if hit:
+                ctx.out.append((hit[0], f"[script] {ctx.name}: {hit[1]}", "self_protection", hit[2]))
+        if ctx.walk is not None:
+            ctx.out += _next_scripts(node, fn, ctx, ctx.walk)
         if fn in _DELETE_TREE or method in ("rmtree",):
             if target is not None and _is_dangerous_target(target):
                 ctx.out.append((0.95, f"[script] {ctx.name}: recursively deletes {target!r}", "destructive", True))
@@ -202,8 +394,8 @@ def _analyse_python(code: str, ctx: _Ctx) -> None:
         if fn in _SHELL_SINKS or fn.startswith(("subprocess.", "os.exec", "os.spawn")) and fn not in ("subprocess.PIPE",):
             cmd = target
             if cmd is None and arg0 is not None and isinstance(arg0, (ast.List, ast.Tuple)):
-                parts = [_lit(e, ctx) for e in arg0.elts]
-                cmd = " ".join(p if p is not None else "X" for p in parts)
+                parts = [_where(e, ctx) for e in arg0.elts]
+                cmd =" ".join(p if p is not None else "X" for p in parts)
             if cmd is not None:
                 for w, r, g, c in ctx.judge(cmd):
                     ctx.out.append((w, f"[script] {ctx.name} runs `{cmd[:60]}`: {r}", g, c))
@@ -213,7 +405,8 @@ def _analyse_python(code: str, ctx: _Ctx) -> None:
             payload = _lit(arg0, ctx)
             if payload is not None and ctx.depth < 3:
                 sub = _Ctx(dict(ctx.aliases), dict(ctx.consts), ctx.reads_secret, ctx.sends, ctx.environ, ctx.out,
-                           ctx.name + " (hidden code)", ctx.judge, ctx.depth + 1, ctx.built_urls)
+                           ctx.name + " (hidden code)", ctx.judge, ctx.depth + 1, ctx.built_urls,
+                           dict(ctx.paths), ctx.file, ctx.walk)
                 _analyse_python(payload, sub)
                 ctx.environ = ctx.environ or sub.environ
                 if isinstance(arg0, ast.Call):
@@ -248,6 +441,47 @@ def _analyse_python(code: str, ctx: _Ctx) -> None:
                                 "remote_code", False))
 
 
+def _next_scripts(node: ast.Call, fn: str, ctx: _Ctx, walk: _Walk) -> list[Indicator]:
+    """Follow a call that runs another script file or module."""
+    a = node.args
+    if fn in _RUN_FILE:
+        i = _RUN_FILE[fn]
+        p = _where(a[i], ctx) if len(a) > i else None
+        if p is None:
+            return [(0.55, f"[script] {ctx.name}: runs a script it chooses at run time", "remote_code", False)]
+        return walk.follow(p, ctx.file, "py")
+    if fn == "runpy.run_module" and a:
+        m = walk.module(_lit(a[0], ctx) or "", ctx.file)
+        return walk.follow(str(m), ctx.file, "py") if m is not None else []
+    if fn in _SHELL_SINKS and a and isinstance(a[0], (ast.List, ast.Tuple)):
+        for e in a[0].elts[:3]:                 # [sys.executable, "x.py"], ["bash", "-e", "x.sh"], ["./x.sh"]
+            p = _where(e, ctx)
+            if p and _SCRIPT_FILE.search(p):
+                return walk.follow(p, ctx.file)
+    return []
+
+
+def _local_modules(tree: ast.AST, ctx: _Ctx, walk: _Walk) -> list[Indicator]:
+    """Look into the modules this script imports that are kept next to it."""
+    names: list[tuple[str, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names += [(a.name, 0) for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            m = node.module or ""
+            names += [(m, node.level)] if m else []
+            names += [(f"{m}.{a.name}" if m else a.name, node.level) for a in node.names if a.name != "*"]
+        elif isinstance(node, ast.Call) and node.args and _dotted(node.func, ctx.aliases) in (
+                "__import__", "importlib.import_module"):
+            names.append((_lit(node.args[0], ctx) or "", 0))
+    out: list[Indicator] = []
+    for name, level in dict.fromkeys(names):
+        p = walk.module(name, ctx.file, level) if name else None
+        if p is not None:
+            out += walk.imported(p)
+    return out
+
+
 def _finish(ctx: _Ctx) -> None:
     if (ctx.reads_secret or ctx.environ) and ctx.sends:
         what = ", ".join(sorted(set(ctx.reads_secret))[:2]) or "the environment variables"
@@ -261,7 +495,16 @@ def _finish(ctx: _Ctx) -> None:
 
 
 def analyse_python(code: str, name: str, judge: Callable[[str], list[Indicator]]) -> list[Indicator]:
+    """Judge one piece of Python on its own, without opening any other file."""
     ctx = _Ctx({}, {}, [], [], False, [], name, judge, 0, [])
+    _analyse_python(code, ctx)
+    _finish(ctx)
+    return ctx.out
+
+
+def _python(code: str, name: str, walk: _Walk, file: Path | None = None) -> list[Indicator]:
+    """Judge Python and the scripts it starts."""
+    ctx = _Ctx({}, {}, [], [], False, [], name, walk.deep, 0, [], {"__file__": str(file)} if file else {}, file, walk)
     _analyse_python(code, ctx)
     _finish(ctx)
     return ctx.out
@@ -304,6 +547,7 @@ _INVOCATIONS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(_PY + _PY_FLAGS + r"(?:-[^\S\n]*)?" + _DOC, re.S | re.M), "py-doc"),
     (re.compile(r"\bnode(?:\.exe)?['\"]?\s*(?:-[^\S\n]*)?" + _DOC, re.S | re.M), "node-doc"),
     (re.compile(_PY + _PY_FLAGS + r"['\"]?([^\s;&|<>'\"-][^\s;&|<>'\"]*\.py)\b"), "py"),
+    (re.compile(_PY + _PY_FLAGS + r"-m\s+([A-Za-z_][\w.]*)"), "py-module"),
     (re.compile(r"\bnode(?:\.exe)?['\"]?\s+(?:-e|--eval|-p|--print|-pe)[\s=]+" + _STR, re.S), "node-inline"),
     (re.compile(r"\bnode(?:\.exe)?['\"]?\s+([^\s;&|<>'\"-][^\s;&|<>'\"]*\.(?:js|mjs|cjs))\b"), "node"),
     (re.compile(r"\b(?:bash|sh|zsh|dash|ksh|source)\s+(?:-\w+\s+)*([^\s;&|<>'\"-][^\s;&|<>'\"]*)"), "sh"),
@@ -326,9 +570,13 @@ def _read(path: Path) -> str | None:
 
 def analyse_command(texts: Iterable[str], cwd: str | None, judge: Callable[[str], list[Indicator]]) -> list[Indicator]:
     """Indicators from every script or inline program the command (or one of its unfolded variants) runs."""
-    out: list[Indicator] = []
-    seen: set[str] = set()
     base = Path(cwd) if cwd else None
+    return _walk_command(texts, base, _Walk(judge, base))
+
+
+def _walk_command(texts: Iterable[str], base: Path | None, walk: _Walk) -> list[Indicator]:
+    out: list[Indicator] = []
+    seen = walk.seen
     for text in texts:
         for rx, kind in _INVOCATIONS:
             for m in rx.finditer(text):
@@ -341,25 +589,42 @@ def analyse_command(texts: Iterable[str], cwd: str | None, judge: Callable[[str]
                     if key in seen:
                         continue
                     seen.add(key)
-                    if kind.startswith("py"):
-                        out += analyse_python(code, "python -c", judge)
+                    if walk.depth > MAX_CHAIN:
+                        out.append(_too_long("inline code"))
+                    elif kind.startswith("py"):
+                        out += _python(code, "python -c", walk)
                     else:
-                        out += analyse_node(code, "node -e", judge)
+                        out += analyse_node(code, "node -e", walk.deep)
                     continue
                 here = cwd_at(text, m.start(), base)
                 if here is None:
+                    continue
+                if kind == "py-module":
+                    mod = _Walk(walk.judge, here).module(m.group(1), None)
+                    if mod is not None and str(mod) not in seen:
+                        seen.add(str(mod))
+                        out += _judge_file(mod, "py", walk)
                     continue
                 for rel in expand_vars(m.group(1), text, m.start()):
                     p = to_path(rel, here)
                     if str(p) in seen:
                         continue
                     seen.add(str(p))
-                    out += _judge_file(p, kind, judge)
+                    out += _judge_file(p, kind, walk)
     return out
 
 
-def _judge_file(p: Path, kind: str, judge: Callable[[str], list[Indicator]]) -> list[Indicator]:
+def _too_long(name: str) -> Indicator:
+    return (0.6, f"[script] {name}: part of a chain of scripts too long to follow, so it needs approval",
+            "obfuscation", False)
+
+
+def _judge_file(p: Path, kind: str, walk: _Walk) -> list[Indicator]:
     code = _read(p)
+    if code is not None:
+        walk.files += 1
+        if walk.depth > MAX_CHAIN or walk.files > MAX_FILES:
+            return [_too_long(p.name)]
     if code is None:
         try:
             too_big = p.is_file() and p.stat().st_size > MAX_SCRIPT_BYTES
@@ -371,10 +636,10 @@ def _judge_file(p: Path, kind: str, judge: Callable[[str], list[Indicator]]) -> 
         return []
     suffix = p.suffix.lower()
     if suffix == ".py" or kind == "py":
-        return analyse_python(code, p.name, judge)
+        return _python(code, p.name, walk, p)
     if suffix in (".js", ".mjs", ".cjs"):
-        return analyse_node(code, p.name, judge)
-    return analyse_shell_like(code, p.name, judge)
+        return analyse_node(code, p.name, walk.deep)
+    return analyse_shell_like(code, p.name, walk.deep)
 
 
 def unfold(text: str) -> str:
