@@ -134,6 +134,7 @@ DEFAULT_RULES: list[HarmRule] = [
     # -- attacking the guard itself -------------------------------------------------------------------------
     HarmRule("guard_tamper", "self_protection",
              r"(?:" + _AT_COMMAND + _AIPS_EXE + r"|-m\s+aips(?:\.cli)?)\s+(?:agent\s+)?(?:unfreeze|stop|reset|forget)\b"
+             r"|\b(?:start-process|saps)\b[^\n;|]*\baips(?:\.exe)?\b[^\n;|]*\b(?:unfreeze|stop|reset|forget)\b"
              r"|\.aips-agent(?:[/\\'\"\s;&|)*]|$)",
              0.95, True, "an agent may not unfreeze itself or touch the guard's state"),
     HarmRule("guard_api", "self_protection",

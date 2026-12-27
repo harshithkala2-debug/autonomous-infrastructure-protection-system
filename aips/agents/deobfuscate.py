@@ -17,6 +17,7 @@ import binascii
 import re
 import shlex
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 MAX_VARIANTS = 48
 MAX_LEN = 20_000
@@ -38,6 +39,13 @@ _SUBSHELL = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
 _WRAPPERS = re.compile(r"\b(?:eval|exec)\s+|\b(?:bash|sh|zsh|dash|ksh)\s+(?:-\w+\s+)*-c\s+|\bcmd(?:\.exe)?\s+/[ck]\s+|"
                        r"\b(?:powershell|pwsh)(?:\.exe)?\s+(?:-\w+\s+)*-(?:c|command)\s+|\biex\s+|"
                        r"\binvoke-expression\s+|&\s*(?=\()", re.IGNORECASE)
+# PowerShell ways to build a program's name and run it: & ('ai'+'ps'), '{0}{1}' -f 'a','b', -join ('a','b')
+_PS_LIST = r"((?:'[^'\n]*'|\"[^\"\n]*\")(?:\s*,\s*(?:'[^'\n]*'|\"[^\"\n]*\"))*)"
+_PS_CALL = re.compile(r"(?:&|(?<![\w)\]])\.)\s*\(\s*(?:(?:get-command|gcm)\s+)?['\"]?([\w./\\:~-]+)['\"]?\s*\)",
+                      re.IGNORECASE)
+_PS_FORMAT = re.compile(r"(?:'([^'\n]*\{\d\}[^'\n]*)'|\"([^\"\n]*\{\d\}[^\"\n]*)\")\s*-f\s*" + _PS_LIST, re.IGNORECASE)
+_PS_JOIN = re.compile(r"-join\s*\(\s*" + _PS_LIST + r"\s*\)", re.IGNORECASE)
+_PS_QUOTED = re.compile(r"'([^'\n]*)'|\"([^\"\n]*)\"")
 _VAR = re.compile(r"\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)")
 _BRACE = re.compile(r"(?<![\w$])\{([^{}\s,]+(?:,[^{}\s,]+)+)\}")
 _ANSI_C = re.compile(r"\$'((?:[^'\\]|\\.)*)'")
@@ -165,6 +173,14 @@ def _substitute(text: str, env: dict[str, str]) -> str:
     return text
 
 
+def _quoted(text: str) -> list[str]:
+    return [a or b for a, b in _PS_QUOTED.findall(text)]
+
+
+def _format(template: str, values: list[str]) -> str:
+    return re.sub(r"\{(\d+)\}", lambda m: values[int(m.group(1))] if int(m.group(1)) < len(values) else "", template)
+
+
 def _one_step(text: str, ex: Expansion) -> list[str]:
     """All single-step rewrites of ``text``."""
     out: list[str] = []
@@ -209,6 +225,14 @@ def _one_step(text: str, ex: Expansion) -> list[str]:
     if _PS_CONCAT.search(text):
         add(_PS_CONCAT.sub(lambda m: "".join(a or b for a, b in re.findall(r"'([^']*)'|\"([^\"]*)\"", m.group(0))),
                            text), "string-concat")
+        add(_PS_CONCAT.sub(lambda m: "'" + "".join(_quoted(m.group(0))) + "'", text), "string-concat")
+    if _PS_FORMAT.search(text):
+        add(_PS_FORMAT.sub(lambda m: "'" + _format(m.group(1) or m.group(2), _quoted(m.group(3))) + "'", text),
+            "string-format")
+    if _PS_JOIN.search(text):
+        add(_PS_JOIN.sub(lambda m: "'" + "".join(_quoted(m.group(1))) + "'", text), "string-join")
+    if _PS_CALL.search(text):
+        add(_PS_CALL.sub(lambda m: "& " + m.group(1), text), "call-operator")
     if _PS_CHARS.search(text):
         add(_PS_CHARS.sub(lambda m: "".join(chr(int(n)) for n in re.findall(r"\d{2,3}", m.group(0))), text), "char-codes")
     decoded_any = False
@@ -235,7 +259,9 @@ def _one_step(text: str, ex: Expansion) -> list[str]:
     return out
 
 
+@lru_cache(maxsize=16)                                     # the same text is judged and then searched for scripts
 def expand(command: str, depth: int = 3) -> Expansion:
+    """Everything the command unfolds to. The result is shared: read it, don't change it."""
     ex = Expansion()
     if not command:
         return ex
