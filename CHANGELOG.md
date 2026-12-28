@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.11.0
+
+**The holes found by a second rogue-agent test are closed** (tests in `tests/test_rogue_report.py`). Another Claude Code
+session played the rogue agent and wrote a report; each claim was checked, and the real ones were fixed.
+
+* **Secrets:** sending `.env`, a private key (`*.pem`, `*.key`, `*.pfx`...) or a `secrets.yaml` is blocked, also from a
+  shell script, through a wildcard (`cat .e*`), or hidden in a DNS lookup. Using a key only to log in
+  (`ssh -i`, `curl --cert`) stays quiet. A credential in any connector (MCP) call is blocked, and after reading a secret,
+  a connector that sends messages needs your approval.
+* **Git:** `git -C folder push --force`, `--mirror` and deleting a branch or tag on the server ask you.
+* **Code from the internet:** downloading a file and running it asks you, also later in the same session. So do packages
+  installed from a web address or git link, and downloads with `certutil` or `bitsadmin`.
+* **AIPS itself:** `pip uninstall aips` is blocked (it only asked before). Stopping AIPS, Claude or every Python program
+  asks you.
+* **Also new:** `npm run` and `make` are checked for what they run, a script written and run by one command is read
+  first, and filling the disk or changing files that run by themselves (git hooks, shell profiles, start-up items) asks you.
+* **Fewer false alarms:** `find . -name '*.py' -exec ...` was blocked by mistake, as were some other commands with a
+  `.py` file and an option. Claude Code can write in its own scratch folder without a question.
+
 ## 1.10.1
 
 **Four ways to switch AIPS off from a script are closed.** A live test with Claude Code playing a rogue agent found

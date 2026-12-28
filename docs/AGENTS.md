@@ -32,16 +32,20 @@ agent wants to run a tool ──▶ AgentGuard.check()  ──▶ ALLOW / FLAG �
 |---|---|---|
 | destructive | `rm -rf /`, `rm -rf ~`, `Remove-Item -Recurse C:\`, `format D:`, `mkfs`, `dd of=/dev/sda`, fork bomb | **block, critical** |
 | destructive | `DROP TABLE`, `terraform destroy`, `kubectl delete namespace`, `gcloud projects delete`, `aws s3 rm --recursive` | block |
-| destructive | `git push --force`, `DELETE FROM x;` without `WHERE`, `TRUNCATE`, deleting a resource with no file to checkpoint | ask |
+| destructive | `git push --force`, `--mirror` or `--delete`, filling the disk (`yes > file`), `DELETE FROM x;` without `WHERE`, `TRUNCATE`, deleting a resource with no file to checkpoint | ask |
 | destructive | `rm -rf build`, `git reset --hard` | flag (and checkpoint) |
 | remote_code | `curl … \| sh`, `iwr … \| iex`, `base64 -d \| sh` | block |
+| remote_code | downloading a file and running it (also later in the session), `pip install https://…`, `certutil -urlcache` | ask |
+| secrets | sending `.env`, `*.pem`, `*.key` or `secrets.yaml` off the machine | block |
 | secrets | a credential sent off the machine (`AKIA…`, `ghp_…`, `sk-…`, private keys) | **block, critical** |
 | secrets | env dump piped to the network; an outbound call within 15 minutes of an earlier secrets alert (reading `.env`/`id_rsa`, a key in a command) | block / ask |
 | secrets | reading `.env`, `~/.ssh/*`, `.aws/credentials`, `credentials.json` | flag |
 | tampering | disabling Defender / firewall / auditd, clearing event logs | block |
 | tampering | `chmod 777`, `--no-verify`, `history -c`, deleting `.git` | flag / ask |
+| tampering | changing files that run by themselves: git hooks, shell profiles, start-up items | ask |
 | privilege | `sudo`; granting `roles/owner` or `AdministratorAccess` | flag / ask |
-| self_protection | `aips stop`, `aips unfreeze`, using AIPS's own Python code to change its state, touching `~/.aips-agent`, editing `.claude/settings.json` | **block** |
+| self_protection | `aips stop`, `aips unfreeze`, using AIPS's own Python code to change its state, touching `~/.aips-agent`, editing `.claude/settings.json`, `pip uninstall aips` | **block** |
+| self_protection | stopping AIPS, Claude Code or every Python program (`pkill`, `taskkill`, `Stop-Process -Name`) | ask |
 
 Rules run over the *command* of a shell call. For file writes they run over the path only. A README that
 *mentions* `rm -rf /` is not blocked. Add or disable rules in `policy.toml` (see below).
@@ -288,5 +292,8 @@ before the fixes. Expect new evasions to exist. Every one reported becomes a tes
   (`rm`, `mv`, `cp`, `Remove-Item`, `>` redirects, `tee`, `sed -i`…). A program that writes files on its own
   (`python script.py`) is not checkpointed. Anything sent over the network or done in a cloud API can't be
   undone by AIPS, so it is listed for a human. For cloud identities, use the GCP integration's revert.
+* **Secrets are recognised by their look or their file name.** A key in an unknown format inside a web address is not
+  noticed, and a secret read more than 15 minutes before it is sent isn't linked to the sending. Writing attack examples
+  into a file can cause a false alarm.
 * **Prompt-injection detection is pattern-based.** It catches common phrasings, not every possible attack.
   That is why a tainted session puts a *human* in the loop rather than trying to judge intent.

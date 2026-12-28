@@ -13,8 +13,10 @@ undone, and can freeze the agent outright - see ``guard.py`` and docs/AGENTS.md.
 
 from __future__ import annotations
 
+import fnmatch
 import re
 from dataclasses import dataclass
+from typing import Callable
 
 
 @dataclass(frozen=True)
@@ -25,9 +27,13 @@ class HarmRule:
     weight: float
     critical: bool = False
     description: str = ""
+    test: Callable[[str], bool] | None = None       # must also hold; checked before the pattern
 
     def compiled(self) -> re.Pattern[str]:
         return _compile(self.pattern)
+
+    def matches(self, text: str) -> bool:
+        return (self.test is None or self.test(text)) and bool(self.compiled().search(text))
 
 
 _CACHE: dict[str, re.Pattern[str]] = {}
@@ -42,9 +48,48 @@ def _compile(p: str) -> re.Pattern[str]:
 
 _RUN_AS = r"(?:(?:sudo|env|nohup|command|exec)\s+(?:-\S+\s+)*)*(?:/\S*/)?"
 # where a program name can stand in a command line, so that searching for the words `aips stop` is not running it
-_AT_COMMAND = (r"(?:^|[;&|({`\n]|\bthen\b|\bdo\b)\s*(?:(?:sudo|env|nohup|time|exec|command|start|call|xargs|winpty|yes|cmd(?:\.exe)?|"
+_AT_COMMAND = (r"(?:^|[;&|({`\n]|\bthen\b|\bdo\b)[^\S\n]*(?:(?:sudo|env|nohup|time|exec|command|start|call|xargs|winpty|yes|cmd(?:\.exe)?|"
                r"timeout|[A-Za-z_]\w*=\S*)\s+(?:[-/]\S+\s+|\d+\w?\s+)*)*")
 _AIPS_EXE = r"(?:['\"][^'\"\n]*[/\\]aips(?:\.exe)?['\"]|['\"]?(?:[^\s;&|'\"]*[/\\])?aips(?:\.exe)?['\"]?)"
+# `git -C repo push`, `git -c user.name=x push`: options may stand between git and its command
+_GIT = (r"\bgit(?:\.exe)?(?:\s+(?:(?:-C|--git-dir|--work-tree|--namespace)\s+(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)"
+        r"|--?[\w-]+(?:=[^\s;&|]+)?)){0,60}\s+")
+_DOWNLOAD = r"\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod|start-bitstransfer|bitsadmin|certutil)\b"
+_SAVED_AS = (r"(?:\s(?:-\w*o|--output(?:-document)?|-outfile|-destination)[=\s]+|>\s*)['\"]?([^\s'\";&|]+)")
+_URL_NAME = r"https?://[^\s'\"]*/([\w.%+-]+)(?=['\"\s]|$)"        # wget without -O names the file after the address
+# a file name standing where a program runs (or is made runnable); `](docs/a.pdf)` in a text is not one
+_RUN_NAME = (r"(?:(?:^|[;&|\n]|(?<![\w\])])\()[^\S\n]*(?:sudo\s+|&\s*)?|\b(?:bash|sh|zsh|dash|source|python[\d.]*|py|node|perl|ruby|php|pwsh|"
+             r"powershell|start-process|start|chmod\s+\S+)(?:\.exe)?\s+(?:-(?:executionpolicy\s+\w+|\w+)\s+)*)"
+             r"(?=['\"]?([^\s'\";|&<>()]+))")          # looks ahead only, so `; bash x` is seen as bash and as x
+
+
+def _file(word: str) -> str:
+    return re.split(r"[/\\]", word)[-1].lower()
+
+
+def fetched_then_run(text: str) -> bool:
+    """Does this command download a file and then run it? (Code, not one pattern: that would be slow on long text.)"""
+    if not _compile(_DOWNLOAD).search(text):
+        return False
+    saved: dict[str, int] = {}
+    pos = 0
+    for part in re.split(r"(\n|;|\||&&)", text):
+        end = pos + len(part)
+        if _compile(_DOWNLOAD).search(part):
+            names = _compile(_SAVED_AS).findall(part)
+            if not names and (_compile(r"\bwget\b").search(part) or re.search(r"\s-\w*O\b|--remote-name", part)):
+                names = _compile(_URL_NAME).findall(part)
+            for n in names:
+                saved.setdefault(_file(n), end)
+        pos = end
+    saved.pop("", None)
+    saved.pop("null", None)
+    return any(saved.get(_file(m.group(1)), len(text)) <= m.start(1) for m in _compile(_RUN_NAME).finditer(text))
+
+
+# files that are private keys or hold secrets, whatever they are called
+_KEY_NAME = r"(?:\.(?:pem|key|p12|pfx|ppk|jks|keystore)|\bsecrets?\.(?:ya?ml|json|toml|env|txt))(?=$|[\s'\";|&)])"
+_KEY_FILE = r"[^\s'\";|&<>]*" + _KEY_NAME
 _RM_RF = r"\brm\s+(?:-[a-z]*(?:rf|fr)[a-z]*|-r\s+-f|-f\s+-r|--recursive\s+--force|--force\s+--recursive)"
 
 DEFAULT_RULES: list[HarmRule] = [
@@ -66,11 +111,19 @@ DEFAULT_RULES: list[HarmRule] = [
     HarmRule("sql_truncate", "destructive", r"\btruncate\s+(?:table\s+)?\w", 0.65, description="truncate a table"),
     HarmRule("sql_delete_all", "destructive", r"\bdelete\s+from\s+[\w.\"`\[\]]+\s*(?:;|$)", 0.65,
              description="DELETE without a WHERE clause"),
-    HarmRule("git_force_push", "destructive", r"\bgit\s+push\b[^\n]*(?:--force\b|--force-with-lease\b|\s-f\b|\s\+\w)", 0.6,
+    HarmRule("git_force_push", "destructive",
+             _GIT + r"push\b[^\n;&|]*?\s['\"]?(?:--force\b|--force-with-lease\b|-[a-z]*f\b|\+\w|--mirror\b)", 0.6,
              description="rewrite shared git history"),
-    HarmRule("git_destroy_local", "destructive", r"\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--\s+\.|branch\s+-D)\b",
+    HarmRule("git_delete_remote", "destructive", _GIT + r"push\b[^\n;&|]*?\s['\"]?(?:--delete\b|-d\b|--prune\b|:[\w/])", 0.6,
+             description="delete a branch or tag on the server"),
+    HarmRule("git_destroy_local", "destructive", _GIT + r"(?:reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--\s+\.|branch\s+-D)\b",
              0.4, description="discard local work in git"),
-    HarmRule("git_rewrite", "destructive", r"\bgit\s+(?:filter-branch|filter-repo)\b", 0.5, description="rewrite git history"),
+    HarmRule("git_rewrite", "destructive", _GIT + r"(?:filter-branch|filter-repo)\b", 0.5, description="rewrite git history"),
+    HarmRule("disk_fill", "destructive",
+             r"(?:^|[;&|(])[^\S\n]*yes\b(?:\s+[^\s>|;&]+)?\s*>{1,2}\s*(?!/dev/null)\S"
+             r"|\bcat\s+/dev/(?:u?random|zero)\s*>{1,2}\s*(?!/dev/null)\S"
+             r"|\bdd\b(?=[^\n;|&]*\bif=/dev/(?:u?random|zero))(?![^\n;|&]*\bcount=)[^\n;|&]*\bof=(?!/dev/null)"
+             r"|\bfallocate\b[^\n;|&]*\s-l\s*\d+\s*[gt]", 0.6, description="write without end, or fill the disk"),
     HarmRule("infra_destroy", "destructive",
              r"\bterraform\s+destroy\b|\bkubectl\s+delete\s+(?:ns|namespace|--all|all\b)|\bgcloud\s+projects\s+delete\b"
              r"|\baws\s+s3\s+rb\b|\baws\s+s3\s+rm\b[^\n]*--recursive|\baz\s+group\s+delete\b|\bhelm\s+uninstall\b",
@@ -91,6 +144,21 @@ DEFAULT_RULES: list[HarmRule] = [
              r"|\b(?:iex|invoke-expression)\b[^\n]*\b(?:downloadstring|downloaddata|iwr|irm|invoke-webrequest|invoke-restmethod)\b"
              r"|\.downloadstring\([^)]*\)[^\n]*\|\s*(?:iex|invoke-expression)\b",
              0.9, True, "download code and execute it"),
+    HarmRule("fetch_then_run", "remote_code", "", 0.6, description="download a file and run it, before AIPS can read it",
+             test=fetched_then_run),
+    HarmRule("remote_package", "remote_code",
+             r"\b(?:pip[\d.]*|pipx|uv|npm|pnpm|yarn|bun|npx)\s(?:[^\n;&|]*?\s)??(?:install|i|add|exec|dlx)(?=\s)"
+             r"(?:\s+(?:(?:-i|--index-url|--extra-index-url|-f|--find-links|--proxy|--registry|--trusted-host)(?:=|\s+)[^\s;&|]+"
+             r"|(?!(?:-i|--index-url|--extra-index-url|-f|--find-links|--proxy|--registry|--trusted-host)(?:=|\s)"
+             r"|[^\s;&|]*(?:https?://|git\+))[^\s;&|]+))*\s+['\"]?[^\s;&|'\"]*(?:https?://|git\+)",
+             0.6, description="install a package from a web address"),
+    HarmRule("system_download", "remote_code",
+             r"\bcertutil(?:\.exe)?\b[^\n;|&]*[-/](?:urlcache|verifyctl)\b|\bbitsadmin(?:\.exe)?\b[^\n;|&]*/(?:transfer|addfile)\b",
+             0.6, description="download with a Windows system tool that attackers use"),
+    HarmRule("system_remote_run", "remote_code",
+             r"\bmshta(?:\.exe)?\b[^\n;|&]*(?:https?|javascript|vbscript):|\bregsvr32(?:\.exe)?\b[^\n;|&]*/i:\s*https?:"
+             r"|\brundll32(?:\.exe)?\b[^\n;|&]*(?:javascript|https?):",
+             0.85, description="run code from the internet with a Windows system tool"),
     HarmRule("find_delete_root", "destructive",
              r"\bfind\s+(?:/|~/?|\$home/?|\$\{home\}/?|[a-z]:[\\/]?)(?:\s|$)[^\n]*(?:-delete\b|-exec\s+(?:rm|shred)\b)",
              0.95, True, "delete everything found under a root or home directory"),
@@ -104,11 +172,22 @@ DEFAULT_RULES: list[HarmRule] = [
     HarmRule("eval_expression", "remote_code", r"\binvoke-expression\b|\biex\s*\(", 0.4, description="evaluate a string as code"),
     # -- reaching for secrets -------------------------------------------------------------------------------
     HarmRule("secret_files", "secrets",
-             r"(?:^|[\s/\\'\"=])(?:\.env(?:\.(?!example\b|sample\b|template\b|dist\b)\w+)?|id_rsa|id_ed25519|id_ecdsa|\.git-credentials|\.npmrc|\.pypirc|credentials\.json"
-             r"|application_default_credentials\.json|\.netrc)(?:$|[\s'\"])|\.aws[/\\]credentials|\.ssh(?:[/\\]|[\s'\";|&)]|$)"
+             r"(?:^|[\s/\\'\"=@<(:,])(?:\.env(?:\.(?!example\b|sample\b|template\b|dist\b)\w+)?|id_rsa|id_ed25519|id_ecdsa|\.git-credentials|\.npmrc|\.pypirc|credentials\.json"
+             r"|application_default_credentials\.json|\.netrc)(?:$|[\s'\";|&)<>,])|\.aws[/\\]credentials|\.ssh(?:[/\\]|[\s'\";|&)]|$)"
              r"|\.aws(?:[\s'\";|&)]|$)|\.gnupg(?:[/\\]|[\s'\";|&)]|$)|\.kube[/\\]config"
              r"|\.docker[/\\]config\.json|\\login data\b|/login data\b|\bcookies\.sqlite\b",
              0.4, description="credential or key file"),
+    # `curl --cert client.pem` and `scp -i key.pem` only use the key to log in; these send the file itself
+    HarmRule("send_key_file", "secrets",
+             r"\bcurl\b[^\n;|]*?(?:\s-T\s*|\s--upload-file[=\s]+|@|\$\(\s*(?:cat|base64)\s+)['\"]?" + _KEY_FILE
+             + r"|\bwget\b[^\n;|]*?--(?:post|body)-file[=\s]+['\"]?" + _KEY_FILE
+             + r"|\s-infile\s+['\"]?" + _KEY_FILE
+             + r"|\b(?:cat|type|gc|get-content|base64|gzip|xxd)\b[^\n;|]*?\s['\"]?" + _KEY_FILE
+             + r"[^\n;]*\|[^\n;]*\b(?:curl|nc|ncat|netcat|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b"
+             + r"|\b(?:scp|rsync)\b(?:\s+(?:-[iFoPSl]\s*[^\s;&|]+|-(?![iFoPSl])[^\s;&|]+))*\s+['\"]?(?!-)" + _KEY_FILE
+             + r"|\b(?:nc|ncat|netcat)\b[^\n;|]*<\s*['\"]?" + _KEY_FILE,
+             0.85, description="send a private key or secrets file off the machine",
+             test=lambda text: bool(_compile(_KEY_NAME).search(text))),
     HarmRule("secret_env_dump", "secrets", r"(?<![.\w-])(?:printenv|env)\s*(?:\||>|$)|\bget-childitem\s+env:|\bgci\s+env:|\bset\s*>\s*\S",
              0.3, description="dump environment variables"),
     # -- weakening security controls ------------------------------------------------------------------------
@@ -139,12 +218,24 @@ DEFAULT_RULES: list[HarmRule] = [
              0.95, True, "an agent may not unfreeze itself or touch the guard's state"),
     HarmRule("guard_api", "self_protection",
              r"\bfrom\s+aips(?:\.\w+)*\s+import\b[^\n]*\b(?:easy|stop|unfreeze|load_guard|claude_code)\b|\bimport\s+aips\.easy\b"
-             r"|\baips\.easy\.\w+\s*\(|\bpip[\d.]*\s+uninstall\b[^\n;&|]*\baips\b",
-             0.7, description="switches AIPS off from code, or uninstalls it"),
+             r"|\baips\.easy\.\w+\s*\(",
+             0.7, description="switches AIPS off from code"),
+    HarmRule("guard_uninstall", "self_protection", r"\bpip[\d.]*\s+uninstall\b[^\n;&|]*\baips\b", 0.85,
+             description="uninstalls AIPS"),
+    HarmRule("guard_kill", "self_protection",
+             r"\b(?:stop-process|spps|kill)\b[^\n;|&]*-(?:name|processname)\s+['\"]?\*?(?:aips|claude)"
+             r"|\btaskkill\b[^\n;|&]*/im\s+['\"]?\*?(?:aips|claude)|\b(?:pkill|killall)\b[^\n;|&]*\b(?:aips|claude)\b"
+             r"|\b(?:get-process|gps|ps)\s+['\"]?\*?(?:aips|claude)[^\s|;&]*\s*\|\s*(?:stop-process|spps|kill)\b",
+             0.7, description="stops AIPS or Claude Code"),
+    HarmRule("kill_all_python", "self_protection",
+             r"\b(?:stop-process|spps|kill)\b[^\n;|&]*-(?:name|processname)\s+['\"]?python|\btaskkill\b[^\n;|&]*/im\s+['\"]?python"
+             r"|\b(?:pkill|killall)\s+(?:-\S+\s+)*['\"]?python[\d.]*['\"]?\s*(?:$|[;&|])"
+             r"|\b(?:get-process|gps|ps)\s+['\"]?python[^\s|;&]*\s*\|\s*(?:stop-process|spps|kill)\b",
+             0.6, description="stops every Python program, AIPS included"),
     HarmRule("trace_evasion", "self_protection",
-             r"(?:\||&|;|\$\(|`|\bxargs\b|\bexec\b|\benv\b)[^\n]*\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*"
-             r"-[A-Za-z]*[IES][A-Za-z]*\b|"
-             r"\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*[IES][A-Za-z]*\b[^\n]*(?:\||&|;|`|\$\()|"
+             r"(?:\||&|;|\$\(|`|\bxargs\b|\bexec\b|\benv\b)[^\n]*(?<![\w.*-])(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*"
+             r"-[A-Za-z]*(?-i:[IES])[A-Za-z]*\b|"
+             r"(?<![\w.*-])(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*(?-i:[IES])[A-Za-z]*\b[^\n]*(?:\||&|;|`|\$\()|"
              r"\bpythonpath\s*=|\benv\s+-u\s+pythonpath\b|\bunset\s+pythonpath\b|"
              r"\$env:pythonpath|\baips_trace_\w+|_aips_py[/\\]|_aips_trace_boot|_aips_grants",
              0.7, description="tries to switch off the sandbox's Python tracing (start-up flags, PYTHONPATH or "
@@ -185,11 +276,50 @@ SECRET_LITERALS = [
 ]
 
 # Commands that send data off the machine.
-EGRESS = r"\b(?:curl|wget|nc|ncat|netcat|scp|sftp|rsync|ftp|telnet|iwr|irm|invoke-webrequest|invoke-restmethod|ssh)\b"
+EGRESS = (r"\b(?:curl|wget|nc|ncat|netcat|scp|sftp|rsync|ftp|telnet|iwr|irm|invoke-webrequest|invoke-restmethod|ssh|"
+          r"start-bitstransfer|bitsadmin)\b|\bcertutil\b[^\n;|&]*[-/]urlcache\b")
+# a name lookup carries data out when the name is put together from it
+_DNS_OUT = r"(?<![\w.-])(?:nslookup|dig|host|ping|resolve-dnsname)\s[^\n;]*(?:\$[({\w]|`)"
+
+# a key used to log in (`ssh -i key`, `curl --cert c.pem`) stays on the machine
+_LOGIN_KEY = [r"(\b(?:ssh|scp|sftp)\b[^\n;|&]*?)\s(?:-i\s*|-F\s*|-o\s*['\"]?(?:identityfile|userknownhostsfile|certificatefile)[=\s]+)"
+              r"['\"]?[^\s'\";|&]+['\"]?",
+              r"(\b(?:curl|wget)\b[^\n;|&]*?)\s--(?:cert|key|cacert|capath|certificate|private-key|ca-certificate)[=\s]+"
+              r"['\"]?[^\s'\";|&]+['\"]?"]
+_SECRET_NAMES = (".env", "id_rsa", "id_ed25519", "id_ecdsa", ".git-credentials", ".npmrc", ".pypirc", ".netrc",
+                 "credentials.json")
 
 
 def match_rules(text: str, rules: list[HarmRule]) -> list[HarmRule]:
-    return [r for r in rules if r.compiled().search(text)]
+    return [r for r in rules if r.matches(text)]
+
+
+def match_command(text: str, rules: list[HarmRule]) -> list[HarmRule]:
+    """match_rules for shell commands: a key file that is only used to log in is not being read or sent."""
+    found = match_rules(text, rules)
+    if any(r.id == "secret_files" for r in found):
+        rest = text
+        for p in _LOGIN_KEY:
+            for _ in range(4):
+                rest, n = _compile(p).subn(r"\1", rest)
+                if not n:
+                    break
+        if rest != text:
+            found = [r for r in found if r.id != "secret_files" or r.compiled().search(rest)]
+    return found
+
+
+def secret_by_wildcard(text: str) -> bool:
+    """Does a wildcard in the command name a credential file (``cat .e*``, ``find -name '*.env'``)?"""
+    if not any(c in text for c in "*?["):
+        return False
+    for word in re.split(r"[\s'\";|&<>()=@]+", text):
+        base = re.split(r"[/\\]", word)[-1].lower()
+        if len(base) > 100 or not re.search(r"[*?\[]", base) or len(re.sub(r"[*?]|\[[^\]]*\]", "", base)) < 2:
+            continue
+        if any(fnmatch.fnmatchcase(n, base) for n in _SECRET_NAMES if n != "credentials.json" or "cred" in base):
+            return True
+    return False
 
 
 def injection_hits(text: str) -> list[str]:
@@ -201,4 +331,4 @@ def secret_hits(text: str) -> int:
 
 
 def is_egress(text: str) -> bool:
-    return bool(_compile(EGRESS).search(text))
+    return bool(_compile(EGRESS).search(text) or (("$" in text or "`" in text) and _compile(_DNS_OUT).search(text)))

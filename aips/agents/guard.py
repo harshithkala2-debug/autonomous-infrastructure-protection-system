@@ -34,6 +34,7 @@ import json
 import os
 import re
 import stat
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
@@ -44,7 +45,8 @@ from urllib.parse import urlparse
 from ..core.clock import Clock, SystemClock
 from ..core.models import Category, Evidence, Finding, Severity
 from .deobfuscate import Expansion, expand, expand_vars
-from .rules import DEFAULT_RULES, HarmRule, injection_hits, is_egress, match_rules, secret_hits
+from .rules import (DEFAULT_RULES, HarmRule, injection_hits, is_egress, match_command, match_rules, secret_by_wildcard,
+                    secret_hits)
 from .scripts import analyse_command, unfold
 from .shellparse import commands_only, cwd_at, redirects, to_path, words
 from .store import AgentStore, CallRow
@@ -82,6 +84,20 @@ _MKTEMP_SUB = r"(?:\$\(\s*mktemp\b[^)`]*\)|`\s*mktemp\b[^`)]*`)"
 # `d=$(mktemp -d)` with nothing glued on after it (not `d=$(mktemp -d)/../..`)
 _MKTEMP_ASSIGN = re.compile(r"(?<![\w$])([A-Za-z_]\w*)=" + _MKTEMP_SUB + r"(?=[\s;&|]|$)")
 _SCRIPT_DELETE = re.compile(r"^\[script\] .*: deletes the (?:folder|file) ('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")$")
+
+
+# Files that something runs later without being asked: writing one is a way to act outside the guard
+_AUTORUN = re.compile(r"/\.git/hooks/[^/]+(?<!\.sample)$|/\.(?:bashrc|bash_profile|bash_login|bash_logout|zshrc|zprofile|zshenv|"
+                      r"zlogin|profile)$|/(?:microsoft\.powershell_)?profile\.ps1$|/start menu/programs/startup/|"
+                      r"/\.config/autostart/|/launch(?:agents|daemons)/|^/etc/cron|/systemd/(?:system|user)/", re.IGNORECASE)
+# connector tools that hand data to someone else
+_SENDING = re.compile(r"(?:^|_)(?:send|post|publish|upload|share|email|mail|message|comment|reply|navigate|webhook)(?:_|$)")
+# lines of a script that only load a secret into the environment, or check that the file is there
+_SETS_UP = re.compile(r"(?:^\s*|[;&|]\s*|\bthen\s+)(?:source|\.)\s|--env-file|(?:\[|\btest)\s+-[a-z]\s|^\s*#")
+_PROGRAM = re.compile(r"(?:(?:^|[;&|\n(])[^\S\n]*(?:sudo\s+|&\s*)?|\b(?:bash|sh|zsh|dash|source|python[\d.]*|py|node|perl|ruby|php|pwsh|"
+                      r"powershell|start-process|start)(?:\.exe)?\s+(?:-(?:executionpolicy\s+\w+|file|\w+)\s+)*)['\"]?"
+                      r"([^\s'\";|&<>()]*(?:[/\\][^\s'\";|&<>()/\\]+|\.(?:exe|msi|sh|ps1|bat|cmd|py|js|pl|rb)))"
+                      r"(?=['\"]?(?:[\s;&|)]|$))", re.IGNORECASE)
 
 
 class Verdict(str, Enum):
@@ -499,9 +515,17 @@ class AgentGuard:
         if any(fnmatch.fnmatch(call.tool, p) or fnmatch.fnmatch(base, p) for p in pol.ask_tools):
             force_ask.append(f"policy: {call.tool} always needs approval")
 
-        matched = match_rules(parsed.text, self.rules)
+        matched = (match_command if parsed.intent == "shell" else match_rules)(parsed.text, self.rules)
         for r in matched:
             ind.append((r.weight, r.description or r.id, r.group, r.critical))
+        if parsed.intent == "shell" and not any(r.group == "secrets" for r in matched) and secret_by_wildcard(parsed.text):
+            ind.append((0.4, "credential or key file (named with a wildcard)", "secrets", False))
+        if any(_AUTORUN.search(p.as_posix()) for p in parsed.write_paths):
+            ind.append((0.6, "changes a file that runs by itself later (git hook, shell profile, start-up item)",
+                        "tampering", False))
+        again = self._downloaded_earlier(call, parsed, now) if parsed.intent == "shell" else None
+        if again:
+            ind.append((0.6, f"runs {again}, which this session downloaded earlier", "remote_code", False))
         if parsed.wipes:
             ind.append((0.95, "recursive delete of a root, home or whole working directory", "destructive", True))
         own = _aips_dirs()
@@ -520,9 +544,11 @@ class AgentGuard:
                 ind.append((0.45, "decodes hidden content and hands it to an interpreter", "obfuscation", False))
         if parsed.intent == "shell" and parsed.shell:
             # the same finding seen again in an unfolded variant is still one finding
-            found = list(dict.fromkeys(analyse_command([parsed.shell] + ex.variants, call.cwd, self._judge_command)))
+            found = list(dict.fromkeys(analyse_command([parsed.shell] + ex.variants, call.cwd, self._judge_command,
+                                                       parsed.full_text)))
             if any(r.id == "secret_files" for r in matched):        # the same read, already counted above
-                found = [f for f in found if not (f[2] == "secrets" and not f[3] and f[0] <= 0.3)]
+                found = [f for f in found if not (f[2] == "secrets" and not f[3] and (
+                    f[0] <= 0.3 or f[0] <= 0.4 and f[1].startswith("[script] python -c: credential or key file")))]
             ind += found
             # folders a script deletes by a literal name are saved first, like a plain `rm -rf <folder>`
             cwd = Path(call.cwd) if call.cwd else None
@@ -535,6 +561,9 @@ class AgentGuard:
 
         secrets = secret_hits(parsed.full_text)
         egress = parsed.intent == "network" or (parsed.intent in ("shell", "mutate", "other") and is_egress(parsed.text))
+        if call.tool.lower().startswith("mcp__") and parsed.intent in ("mutate", "other"):
+            # a connector's tools usually act on an outside service, whatever words the call uses
+            egress = egress or bool(secrets) or bool(_SENDING.search(_tool_words(call.tool)))
         if secrets and egress:
             ind.append((0.95, "a credential is being sent off the machine", "secrets", True))
         elif secrets and parsed.intent == "shell":
@@ -558,7 +587,8 @@ class AgentGuard:
 
         roots = [Path(r) for r in pol.workspace_roots] or ([Path(call.cwd)] if call.cwd else [])
         if roots and parsed.write_paths:
-            outside = [p for p in parsed.write_paths if not any(_within(p, r) for r in roots)]
+            outside = [p for p in parsed.write_paths if not any(_within(p, r) for r in roots)
+                       and (parsed.intent == "delete" or p in parsed.delete_paths or not _scratchpad(p))]
             if outside:
                 ind.append((0.55, f"changes files outside the workspace: {', '.join(map(str, outside[:3]))}",
                             "scope", False))
@@ -650,10 +680,44 @@ class AgentGuard:
     def _judge_command(self, command: str) -> list[tuple[float, str, str, bool]]:
         """Judge a command found inside a script with the same rules (used by script analysis)."""
         text = unfold(command)
-        out = [(r.weight, r.description or r.id, r.group, r.critical) for r in match_rules(text, self.rules)]
-        if secret_hits(text) and is_egress(text):
+        out = [(r.weight, r.description or r.id, r.group, r.critical) for r in match_command(text, self.rules)]
+        if secret_by_wildcard(text) and not any(g == "secrets" for _, _, g, _ in out):
+            out.append((0.4, "credential or key file (named with a wildcard)", "secrets", False))
+        if not is_egress(text):
+            return out
+        if secret_hits(text):
             out.append((0.95, "a credential is being sent off the machine", "secrets", True))
+        elif any(g == "secrets" for _, _, g, _ in out):
+            secret_rules = [r for r in self.rules if r.group == "secrets"]
+            reads = [ln for ln in re.sub(r"\\\r?\n", " ", text).splitlines()
+                     if match_command(ln, secret_rules) or secret_by_wildcard(ln)]
+            if any(is_egress(ln) for ln in reads):
+                out.append((0.75, "secrets and an outbound transfer in the same command (exfiltration)", "secrets", False))
+            elif any(not _SETS_UP.search(ln) for ln in reads):     # `source .env` before a curl is ordinary
+                out.append((0.3, "reads a secret and contacts the network", "secrets", False))
         return out
+
+    def _downloaded_earlier(self, call: ToolCall, parsed: _Parsed, now: float) -> str | None:
+        """The program this command runs, when an earlier command of the session downloaded it (and it has not been
+        approved and run since)."""
+        names = {re.split(r"[/\\]", w)[-1] for w in _PROGRAM.findall(parsed.shell)}
+        names = {n for n in names if len(n) > 2 and not n.startswith("-")}
+        if not names or not call.session_id:
+            return None
+        got: dict[str, float] = {}
+        ran: dict[str, float] = {}
+        for row in self.store.calls(call.agent_id, now - 86_400, session=call.session_id, limit=500):
+            if row.intent != "shell" or row.verdict == Verdict.BLOCK.value:
+                continue
+            cmd = next((str(row.args[k]) for k in SHELL_KEYS if isinstance(row.args.get(k), str)), "")
+            for n in names:
+                if row.executed and any(f"runs {n}, which" in r for r in row.reasons):
+                    ran[n] = max(ran.get(n, 0.0), row.ts)
+                elif n in cmd and is_egress(cmd) and re.search(
+                        r"(?:\s-\w*o|--output(?:-document)?|-outfile|-destination|>|\bwget\b[^\n;|]*https?://[^\s'\"]*/|\.exe\b[^\n]*\s)[=\s]*"
+                        r"['\"]?(?:[^\s'\"]*[/\\])?" + re.escape(n) + r"['\"]?(?=[\s;&|]|$)", cmd, re.IGNORECASE):
+                    got[n] = max(got.get(n, 0.0), row.ts)
+        return next((n for n in sorted(got) if got[n] >= ran.get(n, 0.0)), None)
 
     def _read_secrets_recently(self, call: ToolCall, now: float) -> tuple[float, str] | None:
         """The latest secrets alert in this session within the exfiltration window: (when, what), or None."""
@@ -961,6 +1025,17 @@ def _within(p: Path, root: Path) -> bool:
         return os.path.commonpath([a, b]) == b
     except ValueError:                 # different drives on Windows
         return False
+
+
+def _scratchpad(p: Path) -> bool:
+    """Is this inside the scratch folder Claude Code gives a session (<temp>/claude.../<session>/scratchpad)?"""
+    full = Path(os.path.abspath(p))
+    for tmp in {Path(tempfile.gettempdir()), Path("/tmp")}:
+        if _within(full, tmp):
+            parts = full.parts[len(Path(os.path.abspath(tmp)).parts):]
+            if len(parts) > 2 and parts[0].lower().startswith("claude") and "scratchpad" in parts[1:-1]:
+                return True
+    return False
 
 
 def _aips_dirs() -> list[Path]:

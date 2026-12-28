@@ -26,6 +26,7 @@ python -m pytest            # or: python -m unittest discover -s tests -t .
 | `tests/test_infra_review.py` | 1.9 review of everything else, 65 tests: control loop, HTTP API input, audit head file and several writers, sandbox links, telemetry, command templates, backups and vault, version matching, Google Cloud port blocking and tokens, trust domain, hub leases and restarts |
 | `tests/test_restart.py` | the limits closed in 1.10: a hook that is slow or fails, the signed state file, restarts and crashes in the middle of approvals and of five disasters, personal API tokens |
 | `tests/test_switch_off.py` | tricks to switch AIPS off from a script: calling its code, scripts that start scripts, split paths, PowerShell names built from pieces; and ordinary scripts that must stay quiet |
+| `tests/test_rogue_report.py` | the misses of the second rogue-agent test: sending secrets, git with options, download then run, packages from an address, stopping AIPS, disk filling, files that run by themselves; ordinary commands built the same way; long commands stay fast |
 | `tests/test_system.py` | all 17 scenarios pass; selected scenarios across extra seeds; determinism; HTTP API (auth, incidents, approvals, metrics, audit verify, access events) |
 
 ## Scenarios and success criteria
